@@ -110,7 +110,7 @@ jobs:
         run: |
           apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-            ca-certificates curl git build-essential pkg-config libasound2-dev libudev-dev file zstd
+            ca-certificates curl git build-essential pkg-config libasound2-dev libudev-dev libxkbcommon-x11-0 file zstd
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0

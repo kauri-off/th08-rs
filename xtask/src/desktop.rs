@@ -74,8 +74,55 @@ fn symlink(_: &str, _: &Path) -> Result<()> {
     bail!("the AppImage is built on Linux only")
 }
 
-// AppDir with only the port binary (glibc, libasound, GPU/window libs come from the host) + optional
-// usr/share/th08/game/ (launcher.rs bundled_candidates).
+#[cfg(target_os = "linux")]
+fn bundle_xkb(appdir: &Path) -> Result<()> {
+    for soname in [
+        "libxkbcommon-x11.so.0",
+        "libxkbcommon.so.0",
+        "libxcb-xkb.so.1",
+    ] {
+        let output = Command::new("cc")
+            .arg(format!("-print-file-name={soname}"))
+            .output()
+            .context("locate AppImage keyboard libraries")?;
+        let path = String::from_utf8(output.stdout)?;
+        let path = Path::new(path.trim());
+        if !output.status.success() || !path.is_absolute() || !path.is_file() {
+            bail!(
+                "AppImage build needs the runtime library {soname} (on Ubuntu install libxkbcommon-x11-0)"
+            );
+        }
+        util::copy(path, &appdir.join("usr/lib").join(soname))?;
+    }
+    for (name, debian, arch) in [
+        (
+            "libxkbcommon",
+            "/usr/share/doc/libxkbcommon-x11-0/copyright",
+            "/usr/share/licenses/libxkbcommon/LICENSE",
+        ),
+        (
+            "libxcb",
+            "/usr/share/doc/libxcb-xkb1/copyright",
+            "/usr/share/licenses/libxcb/COPYING",
+        ),
+    ] {
+        let notice = [Path::new(debian), Path::new(arch)]
+            .into_iter()
+            .find(|path| path.is_file())
+            .with_context(|| format!("locate the license notice for {name}"))?;
+        util::copy(
+            notice,
+            &appdir.join("usr/share/licenses").join(name).join("LICENSE"),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bundle_xkb(_: &Path) -> Result<()> {
+    bail!("the AppImage is built on Linux only")
+}
+
 pub fn appimage(name: &str, out: &Path, game: Option<&Game>) -> Result<()> {
     let root = util::root();
     let tools = util::dist_dir().join("tools");
@@ -114,7 +161,8 @@ pub fn appimage(name: &str, out: &Path, game: Option<&Game>) -> Result<()> {
         &appdir.join("th08.png"),
     )?;
     symlink("th08.png", &appdir.join(".DirIcon"))?;
-    symlink("usr/bin/th08", &appdir.join("AppRun"))?;
+    util::copy(&root.join("packaging/linux/AppRun"), &appdir.join("AppRun"))?;
+    bundle_xkb(&appdir)?;
     if let Some(g) = game {
         g.copy_to(&appdir.join("usr/share/th08/game"))?;
     }

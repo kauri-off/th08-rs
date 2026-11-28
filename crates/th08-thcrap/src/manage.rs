@@ -1,5 +1,4 @@
-//! Translation packs for the launchers: the server's languages with an estimated coverage, install / update into
-//! `<config>/packs/lang_<code>` (download cache `<config>/thcrap`), remove.
+//! Translation pack discovery, coverage, installation and removal.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -44,78 +43,82 @@ impl ServerLang {
     }
 }
 
-fn th08_text(name: &str) -> bool {
-    thpatch::is_text(name) && name.starts_with("th08/")
-}
-
 // Every server language that has (or inherits) th08 files, by id.
 pub fn server_languages(c: &Client) -> Result<Vec<ServerLang>> {
-    let langs = c.languages()?;
-    let rows = std::sync::Mutex::new(BTreeMap::new());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    crate::parallel(8, || {
-        loop {
-            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some((id, title)) = langs.get(i) else {
-                break;
-            };
-            let Ok(raw) = thpatch::files_js(c, id) else {
-                continue;
-            };
-            let Ok(files) = thpatch::file_list(&raw) else {
-                continue;
-            };
-            let deps = c
-                .patch("thpatch", id)
-                .map(|p| p.dependencies())
-                .unwrap_or_default();
-            let base: Vec<String> = deps
-                .into_iter()
-                .filter(|(r, d)| r == "thpatch" && thpatch::valid_lang(d))
-                .map(|(_, d)| d)
-                .collect();
-            let text: BTreeSet<String> = files.keys().filter(|n| th08_text(n)).cloned().collect();
-            let images = files.keys().filter(|n| thpatch::is_image(n)).count();
-            crate::lock(&rows).insert(
-                id.clone(),
-                (title.clone(), base, text, images, thpatch::revision(&raw)),
-            );
-        }
-    });
-    let rows = rows
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut out = Vec::new();
-    for (id, (title, _, own, _, rev)) in &rows {
-        // Base chain, nearest first; files of the whole chain count.
-        let mut base = Vec::new();
+    server_languages_with(|url| c.get(url))
+}
+
+struct CatalogPatch {
+    text: BTreeSet<String>,
+    images: usize,
+    revision: String,
+}
+
+impl From<thpatch::Patch> for CatalogPatch {
+    fn from(patch: thpatch::Patch) -> Self {
         let mut text = BTreeSet::new();
         let mut images = 0;
-        let mut todo = vec![id.clone()];
-        while let Some(l) = todo.pop() {
-            if base.contains(&l) || base.len() > 8 {
-                continue;
+        for name in patch.files.into_keys() {
+            if thpatch::is_th08_text(&name) {
+                text.insert(name);
+            } else if thpatch::is_image(&name) {
+                images += 1;
             }
-            if let Some((_, b, t, im, _)) = rows.get(&l) {
-                text.extend(t.iter().cloned());
-                images = images.max(*im);
-                todo.extend(b.iter().rev().cloned());
-            }
-            base.push(l);
         }
-        base.remove(0);
+        Self {
+            text,
+            images,
+            revision: thpatch::revision(&patch.files_raw),
+        }
+    }
+}
+
+fn server_languages_with(get: impl Fn(&str) -> Result<Vec<u8>> + Sync) -> Result<Vec<ServerLang>> {
+    let raw = get(&format!("{}repo.js", thpatch::SERVER)).context("read repo.js")?;
+    let repo = thpatch::json_object(&raw, "repo.js")?;
+    let langs: BTreeMap<_, _> = repo
+        .get("patches")
+        .and_then(serde_json::Value::as_object)
+        .context("repo.js: no patches")?
+        .iter()
+        .filter(|(id, _)| thpatch::valid_lang(id))
+        .map(|(id, title)| (id.as_str(), title.as_str().unwrap_or("")))
+        .collect();
+    let patches = thpatch::load_languages(
+        langs.keys().map(|&id| id.to_string()),
+        |id| thpatch::patch_at(&get, format!("{}{id}/", thpatch::SERVER), "thpatch", id),
+        CatalogPatch::from,
+    )?;
+    let mut out = Vec::new();
+    for (id, title) in langs {
+        thpatch::check_language_chain(id, &patches).with_context(|| format!("language {id}"))?;
+        let root = &patches[id];
+        let mut base = Vec::new();
+        let mut text: BTreeSet<_> = root.patch.text.iter().collect();
+        let mut images = root.patch.images;
+        let mut seen = BTreeSet::from([id]);
+        let mut todo: Vec<_> = root.bases.iter().rev().map(String::as_str).collect();
+        while let Some(lang) = todo.pop() {
+            if seen.insert(lang) {
+                let node = &patches[lang];
+                text.extend(&node.patch.text);
+                images = images.max(node.patch.images);
+                todo.extend(node.bases.iter().rev().map(String::as_str));
+                base.push(lang.to_string());
+            }
+        }
         let chain_files = text.len().min(TEXT_FILES);
         if chain_files + images == 0 {
             continue;
         }
         out.push(ServerLang {
-            id: id.clone(),
-            title: title.clone(),
+            id: id.to_string(),
+            title: title.to_string(),
             base,
-            text_files: own.len().min(TEXT_FILES),
+            text_files: root.patch.text.len().min(TEXT_FILES),
             chain_files,
             images,
-            revision: rev.clone(),
+            revision: root.patch.revision.clone(),
         });
     }
     Ok(out)
@@ -243,6 +246,232 @@ mod tests {
     use super::*;
 
     #[test]
+    fn catalog_and_install_follow_long_first_shared_base() {
+        let get = |url: &str| {
+            let path = url.strip_prefix(thpatch::SERVER).unwrap();
+            let Some((id, manifest)) = path.split_once('/') else {
+                return Ok(br#"{"patches":{"lang_top":"Top"}}"#.to_vec());
+            };
+            if manifest == "files.js" {
+                return Ok(if id == "lang_shared" {
+                    br#"{"th08/spells.js":7}"#.to_vec()
+                } else {
+                    b"{}".to_vec()
+                });
+            }
+            let deps = match id {
+                "lang_top" => vec!["lang_step-1".into(), "thpatch/lang_shared".into()],
+                "lang_shared" => vec!["lang_top".into(), "aux".into()],
+                "aux" => Vec::new(),
+                step => match step
+                    .strip_prefix("lang_step-")
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+                {
+                    8 => vec!["lang_shared".into()],
+                    n => vec![format!("lang_step-{}", n + 1)],
+                },
+            };
+            Ok(serde_json::to_vec(&serde_json::json!({"dependencies": deps})).unwrap())
+        };
+        let catalog = server_languages_with(get).unwrap();
+        let steps: Vec<_> = (1..=8).map(|n| format!("lang_step-{n}")).collect();
+        let mut bases = steps.clone();
+        bases.push("lang_shared".into());
+        assert_eq!(catalog[0].base, bases);
+        assert_eq!((catalog[0].text_files, catalog[0].chain_files), (0, 1));
+
+        bases.reverse();
+        bases.push("lang_top".into());
+        for langs_only in [true, false] {
+            let chain = thpatch::chain_with(
+                |repo, id| thpatch::patch_at(get, format!("{}{id}/", thpatch::SERVER), repo, id),
+                "lang_top",
+                langs_only,
+                &crate::Stdout,
+            )
+            .unwrap();
+            if !langs_only {
+                bases.insert(0, "aux".into());
+            }
+            assert_eq!(chain.into_iter().map(|p| p.id).collect::<Vec<_>>(), bases);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn replay_fetch_rounds<T>(
+        fixture: &impl Fn(&str) -> Vec<u8>,
+        job: impl Fn(&Client) -> Result<T>,
+    ) -> (Result<T>, usize) {
+        let c = Client::replay();
+        let mut rounds = 0;
+        let result = thpatch::ready(c.fetch_rounds(
+            || {
+                rounds += 1;
+                job(&c)
+            },
+            async |pending| {
+                for url in pending {
+                    c.answer(url, Ok(fixture(url.strip_prefix(thpatch::SERVER).unwrap())));
+                }
+            },
+        ));
+        (result, rounds)
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn browser_catalog_and_install_manifest_rounds_fit_at_language_bound() {
+        let max = thpatch::MAX_LANGUAGE_LAYERS;
+        for (layers, advertise_all) in [(max, false), (max + 1, false), (max + 1, true)] {
+            let fixture = |path: &str| {
+                if path == "repo.js" {
+                    let ids = if advertise_all { 0..layers } else { 0..1 };
+                    let patches: BTreeMap<_, _> =
+                        ids.map(|n| (format!("lang_step-{n}"), "Test")).collect();
+                    return serde_json::to_vec(&serde_json::json!({"patches": patches})).unwrap();
+                }
+                let (id, manifest) = path.split_once('/').unwrap();
+                let (prefix, n) = id.rsplit_once('-').unwrap();
+                let n: usize = n.parse().unwrap();
+                assert!(
+                    prefix != "aux" || n <= 8,
+                    "requested an auxiliary patch past its depth cap"
+                );
+                if manifest == "files.js" {
+                    return if prefix == "lang_step" && n + 1 == layers {
+                        br#"{"th08/spells.js":7}"#.to_vec()
+                    } else {
+                        b"{}".to_vec()
+                    };
+                }
+                let mut deps = Vec::new();
+                if prefix == "lang_step" {
+                    if n + 1 < layers {
+                        deps.push(format!("{prefix}-{}", n + 1));
+                    }
+                    if n == 0 {
+                        deps.push("aux-1".into());
+                    }
+                } else {
+                    assert_eq!(prefix, "aux");
+                    deps.push(format!("{prefix}-{}", n + 1));
+                }
+                serde_json::to_vec(&serde_json::json!({"dependencies": deps})).unwrap()
+            };
+            let (catalog, catalog_rounds) = replay_fetch_rounds(&fixture, server_languages);
+            let (chain, chain_rounds) =
+                replay_fetch_rounds(&fixture, |c| c.chain("lang_step-0", false, &crate::Stdout));
+            if layers == max {
+                let rows = catalog.unwrap();
+                assert_eq!(rows[0].base.len(), max - 1);
+                let ids: Vec<_> = chain.unwrap().into_iter().map(|p| p.id).collect();
+                let expected: Vec<_> = (1..max)
+                    .rev()
+                    .map(|n| format!("lang_step-{n}"))
+                    .chain((1..=8).rev().map(|n| format!("aux-{n}")))
+                    .chain(["lang_step-0".into()])
+                    .collect();
+                assert_eq!(ids, expected);
+                assert_eq!(catalog_rounds, 1 + max + 1);
+                assert_eq!(chain_rounds, max + 8 + 1);
+            } else {
+                assert!(format!("{:#}", catalog.unwrap_err()).contains("exceeds 24 layers"));
+                let error = chain.err().expect("installer accepted too many layers");
+                assert!(format!("{error:#}").contains("exceeds 24 layers"));
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_failures_require_a_complete_retry() {
+        let fixture = |path: &str| -> &'static [u8] {
+            match path {
+                "repo.js" => {
+                    br#"{"patches":{"lang_one":"One","lang_two":"Two","lang_three":"Three","lang_empty":"Empty"}}"#
+                }
+                "lang_one/files.js" => br#"{"th08/spells.js":7}"#,
+                "lang_two/files.js" => br#"{"th08/data/title.png":11}"#,
+                "lang_empty/files.js" => br#"{"th08/spells.js":null,"th07/spells.js":9}"#,
+                "lang_three/patch.js" => {
+                    br#"{"dependencies":["PookChang'e/fonts","thpatch/lang_base"]}"#
+                }
+                "lang_base/patch.js" => br#"{"dependencies":["lang_root"]}"#,
+                "lang_root/files.js" => br#"{"th08/musiccmt.js":3}"#,
+                "lang_three/files.js" | "lang_base/files.js" | "lang_root/patch.js"
+                | "lang_one/patch.js" | "lang_two/patch.js" | "lang_empty/patch.js" => b"{}",
+                _ => panic!("unexpected request for {path}"),
+            }
+        };
+
+        for (path, replacement, reason) in [
+            (
+                "lang_one/files.js",
+                Err("connection reset"),
+                "connection reset",
+            ),
+            ("lang_two/files.js", Err("HTTP 404"), "HTTP 404"),
+            ("lang_two/files.js", Ok("["), "files.js"),
+            ("lang_empty/patch.js", Err("HTTP 404"), "HTTP 404"),
+            (
+                "lang_base/files.js",
+                Err("HTTP 404"),
+                "required by lang_three",
+            ),
+            (
+                "lang_root/patch.js",
+                Err("connection reset"),
+                "required by lang_base",
+            ),
+            ("lang_root/patch.js", Ok("["), "required by lang_base"),
+            (
+                "lang_two/files.js",
+                Ok(r#"{"th08/data/title.png":"invalid"}"#),
+                "invalid CRC",
+            ),
+            (
+                "lang_three/patch.js",
+                Err("connection reset"),
+                "connection reset",
+            ),
+            ("lang_three/patch.js", Ok("{"), "patch.js"),
+            (
+                "lang_three/patch.js",
+                Ok(r#"{"dependencies":"thpatch/lang_one"}"#),
+                "dependencies must be an array",
+            ),
+        ] {
+            let read = |fail: bool| {
+                server_languages_with(|url| {
+                    let request = url.strip_prefix(thpatch::SERVER).unwrap();
+                    if fail && request == path {
+                        return replacement
+                            .map(|body| body.as_bytes().to_vec())
+                            .map_err(anyhow::Error::msg);
+                    }
+                    Ok(fixture(request).to_vec())
+                })
+            };
+            let error = format!("{:#}", read(true).unwrap_err());
+            let (id, file) = path.split_once('/').unwrap();
+            assert!(
+                error.contains(id) && error.contains(file) && error.contains(reason),
+                "{error}"
+            );
+
+            let rows = read(false).unwrap();
+            assert_eq!(
+                rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+                ["lang_one", "lang_three", "lang_two"]
+            );
+            assert_eq!(rows[1].base, ["lang_base", "lang_root"]);
+            assert_eq!((rows[1].text_files, rows[1].chain_files), (0, 1));
+            assert_eq!(rows[2].images, 1);
+        }
+    }
+
+    #[test]
     fn ids_and_estimate() {
         assert_eq!(lang_id("pt-br").unwrap(), "lang_pt-br");
         assert_eq!(lang_id("lang_ru").unwrap(), "lang_ru");
@@ -257,7 +486,7 @@ mod tests {
             revision: String::new(),
         };
         assert_eq!((l.code(), l.estimate()), ("en-gb", 100.0));
-        assert!(th08_text("th08/spells.js") && !th08_text("stringdefs.js"));
+        assert!(thpatch::is_th08_text("th08/spells.js") && !thpatch::is_th08_text("stringdefs.js"));
     }
 
     #[test]
