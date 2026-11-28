@@ -37,6 +37,7 @@ struct SettingRow {
 }
 
 pub(in crate::platform::portmenu) struct SettingsLayout {
+    safe: Rect,
     panel: Rect,
     rail: Option<Rect>,
     list: Rect,
@@ -45,6 +46,7 @@ pub(in crate::platform::portmenu) struct SettingsLayout {
     tabs: Vec<(Rect, Lines)>,
     rows: Vec<SettingRow>,
     pub(in crate::platform::portmenu) geometry: ListGeometry,
+    heading: bool,
     row_size: f32,
     help_size: f32,
     footer: f32,
@@ -66,130 +68,135 @@ impl SettingsLayout {
         let split = lay.shape == Shape::Split
             && 46.0 + ty.tap.max(64.0) + groups.len() as f32 * ty.tap.max(120.0) <= h;
         let lang = model.store.lang();
-        let tab_label = |g| match g {
-            Group::Display => i18n::ui(lang, "settings_picture"),
-            Group::Accessibility => i18n::ui(lang, "settings_advanced"),
-            _ => i18n::group_title(lang, g),
-        };
+        let labels: Vec<_> = groups
+            .into_iter()
+            .map(|g| match g {
+                Group::Display => i18n::ui(lang, "settings_picture"),
+                Group::Accessibility => i18n::ui(lang, "settings_advanced"),
+                _ => i18n::group_title(lang, g),
+            })
+            .collect();
         let min_size = lay.font(13.0, 13.0);
         let tab_min = if lay.touch && !split {
-            let widest_piece = groups
+            labels
                 .iter()
-                .flat_map(|&g| unbreakable(tab_label(g)))
-                .map(|piece| measure.width(piece, Face::Serif, min_size))
-                .fold(0.0, f32::max);
-            ty.tap.max(widest_piece + 8.0)
+                .flat_map(|label| unbreakable(label))
+                .map(|piece| measure.width(piece, Face::Serif, min_size) + 8.0)
+                .fold(ty.tap, f32::max)
         } else {
             0.0
         };
         let pad = if split { 44.0f32 } else { 28.0 }.min(w * 0.09);
+        let pad = if lay.touch {
+            pad.min(((w - ty.tap * 3.0) * 0.5).max(6.0))
+        } else {
+            pad
+        };
         let p = match lay.shape {
             Shape::Split => fx + fw * 416.0 / 640.0,
             Shape::Pillar => fx + fw * 421.33 / 640.0,
             Shape::Column => (fx + fw * 360.0 / 640.0).min(x + w - 534.0),
         };
         let p = if tab_min > 0.0 && w > h {
-            p.min(x + w - groups.len() as f32 * tab_min - pad * 2.0)
+            p.min(x + w - labels.len() as f32 * tab_min - pad * 2.0)
+        } else if lay.touch && !split {
+            p.min(x + w - ty.tap * 3.0 - pad * 2.0)
         } else {
             p
         }
         .max(x);
-        let panel = Rect::new(p, 0.0, size.0 as f32 / u - p, size.1 as f32 / u);
-        let rail = split.then(|| Rect::new(0.0, 0.0, fx, panel.h));
-        let text = Strip {
-            band_x: p + 5.0,
-            band_w: (x + w - p - pad - 5.0).max(1.0),
+        let strip = |p: f32| Strip {
+            band_x: p + pad.min(5.0),
+            band_w: (x + w - p - pad - pad.min(5.0)).max(0.0),
             x: p + pad,
-            w: (x + w - p - pad * 2.0).max(1.0),
+            w: (x + w - p - pad * 2.0).max(0.0),
         };
-        let top = top + 16.0;
+        let text = strip(p);
+        let safe = Rect::new(x, top, w, h);
+        let head_y = top + 16.0;
         let head_h = 64.0f32.max(ty.tap);
-        let count = groups.len().max(1);
+        let count = labels.len().max(1);
         let capacity = (1..=count)
             .take_while(|&n| n as f32 * tab_min <= text.w + 0.01)
             .count()
             .max(1);
         let columns = count.div_ceil(count.div_ceil(capacity));
         let equal = text.w / columns as f32;
-        let size = lay.font(if split { 30.0 } else { 22.0 }, 13.0);
-        let largest = groups
+        let tab_size = lay.font(if split { 30.0 } else { 22.0 }, 13.0);
+        let largest = labels
             .iter()
-            .map(|&g| measure.width(tab_label(g), Face::Serif, size))
+            .map(|label| measure.width(label, Face::Serif, tab_size))
             .fold(1.0, f32::max);
-        let size = if split {
-            size
+        let tab_size = if split {
+            tab_size
         } else {
-            (size * (equal - 8.0).max(1.0) / largest).clamp(min_size, size)
+            (tab_size * (equal - 8.0).max(1.0) / largest).clamp(min_size, tab_size)
         };
         let (tab_x, tab_y, tab_w, tab_h) = if split {
             let tx = x + 20.0;
             (
                 tx,
-                top + head_h + 14.0,
+                head_y + head_h + 14.0,
                 (fx - tx - 24.0).max(1.0),
                 120.0f32.max(ty.tap),
             )
         } else {
-            let th = groups
+            let th = labels
                 .iter()
-                .map(|&g| {
-                    Lines::new(measure, tab_label(g), Face::Serif, size, equal - 8.0).height()
-                        + 12.0
+                .map(|label| {
+                    Lines::new(measure, label, Face::Serif, tab_size, equal - 8.0).height() + 12.0
                 })
                 .fold(44.0f32.max(ty.tap), f32::max);
-            (text.x, top + head_h, equal, th)
+            (text.x, head_y + head_h, equal, th)
         };
-        let tabs = groups
-            .iter()
-            .enumerate()
-            .map(|(i, &g)| {
-                let r = if split {
-                    Rect::new(tab_x, tab_y + i as f32 * tab_h, tab_w, tab_h)
-                } else {
-                    let line = i / columns;
-                    let cells = (groups.len() - line * columns).min(columns);
-                    let indent = (text.w - cells as f32 * tab_w) * 0.5;
-                    Rect::new(
-                        tab_x + indent + (i % columns) as f32 * tab_w,
-                        tab_y + line as f32 * tab_h,
-                        tab_w,
-                        tab_h,
-                    )
-                };
-                (
-                    r,
-                    Lines::new(measure, tab_label(g), Face::Serif, size, r.w - 8.0),
-                )
-            })
-            .collect();
+        let tab = Rect::new(tab_x, tab_y, tab_w, tab_h);
+        let (columns, tab_line_w) = if split { (1, tab_w) } else { (columns, text.w) };
+        let tabs = Self::tab_grid(&labels, tab, columns, tab_line_w, tab_size, measure);
         let back = if split {
-            Rect::new(tab_x, top, tab_w, head_h)
+            Rect::new(tab_x, head_y, tab_w, head_h)
         } else {
-            Rect::new(text.x + text.w * 0.68, top, text.w * 0.32, head_h)
+            let back_w = (text.w * 0.32).max(ty.tap).min(text.w);
+            Rect::new(text.x + text.w - back_w, head_y, back_w, head_h)
         };
         let row_size = lay.font(if split { 28.0 } else { 25.0 }, 11.0);
         let help_size = lay.font(if split { 24.0 } else { 19.0 }, 9.5);
-        let base_h = if split { 120.0f32 } else { 70.0 }.max(ty.tap);
-        let (rows, tops) = Self::layout_rows(
-            model,
-            lay,
-            split,
-            text.w,
-            row_size,
-            (base_h, ty.tap),
-            measure,
-        );
-
+        let bottom = top + h;
         let list_y = if split {
-            top
+            head_y
         } else {
-            tab_y + groups.len().div_ceil(columns) as f32 * tab_h + 8.0
+            tab_y + labels.len().div_ceil(columns) as f32 * tab_h + 8.0
         };
-        let footer =
-            measure.line(Face::Sans, help_size).height * if split { 3.0 } else { 5.0 } + 12.0;
-        let height = (h - (list_y - (top - 16.0)) - footer - 16.0).max(base_h.min(h * 0.4));
-        let list = Rect::new(text.band_x, list_y, text.band_w + pad - 4.0, height);
+        let row_line = measure.line(Face::Serif, row_size).height;
+        let compact = lay.touch && !split && bottom - list_y < ty.tap + row_line * 2.0 + 8.0;
+        let (p, text, back, tabs, list_y) = if compact {
+            let text = strip(x);
+            let back_label = format!("‹ {}", i18n::ui(lang, "paused_title"));
+            let labels = labels.iter().copied().chain([back_label.as_str()]);
+            let (back, tabs, end) =
+                Self::compact_tabs(labels, text, top, ty.tap, min_size, measure);
+            (x, text, back, tabs, end)
+        } else {
+            (p, text, back, tabs, list_y)
+        };
+        let panel = Rect::new(p, 0.0, size.0 as f32 / u - p, size.1 as f32 / u);
+        let rail = split.then(|| Rect::new(0.0, 0.0, fx, panel.h));
+        let (rows, tops) = Self::layout_rows(model, lay, split, text.w, row_size, compact, measure);
+        let row_need = tops.windows(2).map(|t| t[1] - t[0]).fold(ty.tap, f32::max);
+        let footer_line = measure.line(Face::Sans, help_size).height;
+        let (height, footer) = Self::list_height(
+            (bottom - list_y).max(0.0),
+            row_need,
+            footer_line,
+            if split { 3.0 } else { 5.0 },
+        );
+        let list = Rect::new(
+            text.band_x,
+            list_y.min(bottom),
+            (x + w - text.band_x - pad.min(4.0)).max(0.0),
+            height,
+        );
         Self {
+            safe,
             panel,
             rail,
             list,
@@ -198,10 +205,105 @@ impl SettingsLayout {
             tabs,
             rows,
             geometry: ListGeometry { tops, height },
+            heading: !split && !compact,
             row_size,
             help_size,
             footer,
         }
+    }
+
+    fn list_height(
+        available: f32,
+        row_need: f32,
+        footer_line: f32,
+        footer_lines: f32,
+    ) -> (f32, f32) {
+        let footer = (available - row_need - 16.0).min(footer_line * footer_lines + 12.0);
+        if footer >= footer_line + 8.0 {
+            (available - footer - 16.0, footer)
+        } else {
+            (available, 0.0)
+        }
+    }
+
+    fn tab_grid(
+        labels: &[&str],
+        tab: Rect,
+        columns: usize,
+        width: f32,
+        size: f32,
+        measure: &dyn Measure,
+    ) -> Vec<(Rect, Lines)> {
+        labels
+            .chunks(columns)
+            .enumerate()
+            .flat_map(|(row, labels)| {
+                let indent = (width - labels.len() as f32 * tab.w) * 0.5;
+                labels.iter().enumerate().map(move |(column, label)| {
+                    let r = Rect::new(
+                        tab.x + indent + column as f32 * tab.w,
+                        tab.y + row as f32 * tab.h,
+                        tab.w,
+                        tab.h,
+                    );
+                    (r, Lines::new(measure, label, Face::Serif, size, r.w - 8.0))
+                })
+            })
+            .collect()
+    }
+
+    fn compact_tabs<'a>(
+        labels: impl Iterator<Item = &'a str>,
+        text: Strip,
+        mut y: f32,
+        tap: f32,
+        size: f32,
+        measure: &dyn Measure,
+    ) -> (Rect, Vec<(Rect, Lines)>, f32) {
+        let mut pending = labels
+            .map(|label| {
+                let min = unbreakable(label)
+                    .into_iter()
+                    .map(|part| measure.width(part, Face::Serif, size) + 8.0)
+                    .fold(tap, f32::max);
+                (label, min.min(text.w))
+            })
+            .peekable();
+        let mut tabs = Vec::new();
+        while pending.peek().is_some() {
+            let mut line = Vec::new();
+            let mut width = 0.0;
+            while let Some(&(label, min)) = pending.peek() {
+                if !line.is_empty() && width + min > text.w {
+                    break;
+                }
+                pending.next();
+                line.push((label, min));
+                width += min;
+            }
+            let spare = (text.w - width) / line.len() as f32;
+            let mut x = text.x;
+            let mut height = tap;
+            let cells = line
+                .into_iter()
+                .map(|(label, min)| {
+                    let w = min + spare;
+                    let label = Lines::new(measure, label, Face::Serif, size, w - 8.0);
+                    height = height.max(label.height() + 12.0);
+                    let cell = (x, w, label);
+                    x += w;
+                    cell
+                })
+                .collect::<Vec<_>>();
+            tabs.extend(
+                cells
+                    .into_iter()
+                    .map(|(x, w, label)| (Rect::new(x, y, w, height), label)),
+            );
+            y += height;
+        }
+        let (back, _) = tabs.pop().expect("settings Back target");
+        (back, tabs, y)
     }
 
     fn layout_rows(
@@ -210,7 +312,7 @@ impl SettingsLayout {
         split: bool,
         width: f32,
         row_size: f32,
-        (base_h, tap): (f32, f32),
+        compact: bool,
         measure: &dyn Measure,
     ) -> (Vec<SettingRow>, Vec<f32>) {
         let lang = model.store.lang();
@@ -236,13 +338,24 @@ impl SettingsLayout {
                 .fold(0.0, f32::max);
             (widest + 24.0).max(floor).min(width * 0.5)
         };
-        let cell = tap.max(30.0).min(width / 3.0);
+        let tap = Typography::new(&lay).tap;
+        let base_h = if split { 120.0f32 } else { 70.0 }.max(tap);
+        let cell = if lay.touch {
+            tap
+        } else {
+            30.0f32.min(width / 3.0)
+        };
         let value_size = lay.font(if split { 30.0 } else { 24.0 }, 11.0);
         let control_h = tap.max(measure.line(Face::Serif, value_size).height + 6.0);
         let mut tops = vec![0.0];
         let mut push = |h: f32| {
-            let pitch = base_h * 0.5;
-            tops.push(tops[tops.len() - 1] + (h / pitch).ceil().max(2.0) * pitch);
+            let height = if compact {
+                h.max(base_h)
+            } else {
+                let pitch = base_h * 0.5;
+                (h / pitch).ceil().max(2.0) * pitch
+            };
+            tops.push(tops[tops.len() - 1] + height);
         };
         let rows = labels
             .into_iter()
@@ -329,11 +442,46 @@ impl SettingsLayout {
         if let Some(rail) = self.rail {
             scene.rect(rail, PANEL);
             scene.rect(Rect::new(rail.w - 2.0, rail.y, 2.0, rail.h), EDGE);
-        } else {
+        }
+        let safe = self.safe;
+        scene.clipped(safe, |s| self.draw_content(s, &card));
+        scene.hits.retain(|hit| {
+            let r = hit.rect;
+            let width = if tab_index(hit.tag).is_some() || hit.tag == BACK {
+                card.ty.tap
+            } else {
+                0.0
+            };
+            let height = if matches!(hit.tag, LIST | PAGE_UP | PAGE_DOWN) {
+                0.0
+            } else {
+                card.ty.tap
+            };
+            r.x >= safe.x - 0.01
+                && r.y >= safe.y - 0.01
+                && r.x + r.w <= safe.x + safe.w + 0.01
+                && r.y + r.h <= safe.y + safe.h + 0.01
+                && r.w > 0.0
+                && r.h > 0.0
+                && r.w + 0.01 >= width
+                && r.h + 0.01 >= height
+        });
+        scene
+    }
+
+    fn draw_content(&mut self, scene: &mut Scene, card: &Card<'_, '_>) {
+        let model = card.model;
+        let measure = card.measure;
+        if self.heading {
             card.text(
-                &mut scene,
+                scene,
                 card.words.ui("settings_heading"),
-                Rect::new(self.text.x, self.back.y, self.text.w * 0.66, self.back.h),
+                Rect::new(
+                    self.text.x,
+                    self.back.y,
+                    (self.back.x - self.text.x - 5.0).max(0.0),
+                    self.back.h,
+                ),
                 Face::Serif,
                 card.ty.title,
                 HI,
@@ -342,7 +490,7 @@ impl SettingsLayout {
         }
         let back = format!("‹ {}", card.words.ui("paused_title"));
         card.text(
-            &mut scene,
+            scene,
             &back,
             self.back,
             Face::Serif,
@@ -355,7 +503,7 @@ impl SettingsLayout {
             let code = TABS + (u32::try_from(i).unwrap_or_default() << 8);
             let selected = i == model.tab();
             card.marker(
-                &mut scene,
+                scene,
                 r,
                 selected && model.bar() && model.cursor() == Cursor::Tabs,
                 false,
@@ -365,7 +513,7 @@ impl SettingsLayout {
             );
             let y = r.y + (r.h - label.height()) * 0.5;
             label.draw(
-                &mut scene,
+                scene,
                 r.x + 5.0,
                 y,
                 if selected { HI } else { HELP },
@@ -385,7 +533,7 @@ impl SettingsLayout {
         let offset = model.scroll();
         let end = self.list.y + self.list.h;
         let margin = self.text.x + self.text.w;
-        self.draw_rows(&mut scene, &card);
+        self.draw_rows(scene, card);
         let gutter = self.list.x + self.list.w - margin;
         for (tag, show, dir, y) in [
             (PAGE_UP, offset > 0.0, Dir::Up, self.list.y),
@@ -400,43 +548,45 @@ impl SettingsLayout {
                 let r = Rect::new(margin, y, gutter, self.list.h * 0.5);
                 scene.hit(r, tag);
                 scene.arrow(Arrow {
-                    x: r.x + (r.w - 12.0) * 0.5,
+                    x: r.x + (r.w - r.w.min(12.0)) * 0.5,
                     y: if dir == Dir::Up {
                         r.y + 8.0
                     } else {
                         end - 20.0
                     },
-                    size: 12.0,
+                    size: r.w.min(12.0),
                     dir,
                     color: HELP,
                     ring: None,
                 });
             }
         }
-        let keys = model.keys();
-        let help = model.help_row().map_or("", |i| {
-            keys.get(i).map_or_else(
-                || card.words.ui("help_reset_page"),
-                |k| model.store.row_text(k, card.words.lang).1,
-            )
-        });
-        let footer = Rect::new(self.text.x, end + 8.0, self.text.w, self.footer - 8.0);
-        scene.clipped(footer, |s| {
-            let help = Lines::new(
-                measure,
-                &sentence(help),
-                Face::Sans,
-                self.help_size,
-                footer.w,
-            );
-            let y = footer.y + help.height() + 3.0;
-            help.draw(s, footer.x, footer.y, NOTE, 1.0, false);
-            if model.modality() != Modality::Touch {
-                card.settings_hints(s, footer, y);
-            }
-        });
-        scene
+        if self.footer > 0.0 {
+            let keys = model.keys();
+            let help = model.help_row().map_or("", |i| {
+                keys.get(i).map_or_else(
+                    || card.words.ui("help_reset_page"),
+                    |k| model.store.row_text(k, card.words.lang).1,
+                )
+            });
+            let footer = Rect::new(self.text.x, end + 8.0, self.text.w, self.footer - 8.0);
+            scene.clipped(footer, |s| {
+                let help = Lines::new(
+                    measure,
+                    &sentence(help),
+                    Face::Sans,
+                    self.help_size,
+                    footer.w,
+                );
+                let y = footer.y + help.height() + 3.0;
+                help.draw(s, footer.x, footer.y, NOTE, 1.0, false);
+                if model.modality() != Modality::Touch {
+                    card.settings_hints(s, footer, y);
+                }
+            });
+        }
     }
+
     fn draw_rows(&mut self, scene: &mut Scene, card: &Card<'_, '_>) {
         let model = card.model;
         let measure = card.measure;
@@ -466,7 +616,7 @@ impl SettingsLayout {
                 let band = Rect::new(self.list.x, top, rows_clip.w, h);
                 let keyed = model.bar() && model.cursor() == Cursor::Row(i);
                 let hover = model.hovered() == Some(Hit::Row(i));
-                let active = visible >= card.ty.tap;
+                let active = visible + 0.01 >= card.ty.tap;
                 if active {
                     card.marker(s, band, keyed, false, hover, card.pressed(code), opacity);
                 }
@@ -526,8 +676,17 @@ impl SettingsLayout {
                 }
                 for hit in &mut s.hits[first_hit..] {
                     let bottom = (hit.rect.y + hit.rect.h).min(end);
+                    let width = if matches!(hit.tag & 0xff, 0 | TRACK_TAG) {
+                        0.0
+                    } else {
+                        card.ty.tap
+                    };
                     hit.rect.y = hit.rect.y.max(self.list.y);
-                    hit.rect.h = if active && bottom - hit.rect.y >= card.ty.tap {
+                    hit.rect.h = if active
+                        && bottom - hit.rect.y + 0.01 >= card.ty.tap
+                        && hit.rect.x + hit.rect.w <= margin + 0.01
+                        && hit.rect.w + 0.01 >= width
+                    {
                         bottom - hit.rect.y
                     } else {
                         0.0

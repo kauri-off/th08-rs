@@ -612,7 +612,12 @@ fn settings_resize_reveals_key_focus_and_preserves_touch_scroll() {
     use crate::menu_model::{Cursor, Target};
     use crate::platform::portmenu::SceneCard;
 
-    for modality in [Modality::Keys, Modality::Touch] {
+    for (size, modality) in [
+        ((1920, 720), Modality::Keys),
+        ((1920, 720), Modality::Touch),
+        ((720, 480), Modality::Keys),
+        ((720, 480), Modality::Touch),
+    ] {
         let mut r = settings_rig("en");
         r.size = (1920, 1920);
         r.lay = window_layout(r.safe, r.size, 2.75, true, false);
@@ -633,7 +638,7 @@ fn settings_resize_reveals_key_focus_and_preserves_touch_scroll() {
             shown: Some(large),
             ..SceneCard::default()
         };
-        r.size = (1920, 720);
+        r.size = size;
         r.lay = window_layout(r.safe, r.size, 2.75, true, false);
         assert!(card.on_event(
             &WindowEvent::Resized(winit::dpi::PhysicalSize::from(r.size)),
@@ -641,6 +646,7 @@ fn settings_resize_reveals_key_focus_and_preserves_touch_scroll() {
         ));
         assert!(!r.model.moved());
         let shrunk = r.settings_frame(0.0);
+        check_settings_hits(&r, &shrunk, &format!("{size:?}, {modality:?}"));
         assert_eq!(r.model.cursor(), Cursor::Row(row));
         if modality == Modality::Keys {
             assert!(r.model.scroll() > 0.0);
@@ -658,33 +664,114 @@ fn settings_resize_reveals_key_focus_and_preserves_touch_scroll() {
 #[test]
 fn settings_touch_tabs_and_rows_are_reachable_with_or_without_the_overlay() {
     for size in [(720, 1920), (1920, 720)] {
-        for lang in ["en", "ru", "ja"] {
-            for overlay in [true, false] {
-                let mut r = settings_fixture(lang, size, overlay);
-                let tabs = r.model.tabs();
-                assert_eq!(tabs.contains(&crate::settings::Group::Touch), overlay);
-                for (tab, group) in tabs.into_iter().enumerate() {
-                    let case = format!("{size:?}, {lang}, overlay={overlay}, {group:?}");
-                    let tag = check_touch_tabs(&mut r, tab, &case);
-                    r.tap(tag);
-                    assert_eq!(r.model.tab(), tab, "{case}");
-                    check_touch_and_key_rows(&mut r, tag, &case);
+        check_touch_settings(size, SafeArea::default());
+    }
+}
+
+#[test]
+fn settings_compact_landscape_keeps_tabs_and_rows_on_screen() {
+    check_touch_settings((720, 480), SafeArea::default());
+    check_touch_settings(
+        (736, 500),
+        SafeArea {
+            left: 17,
+            top: 9,
+            right: 7,
+            bottom: 15,
+        },
+    );
+}
+
+#[test]
+fn settings_compact_portrait_keeps_full_size_stepper_targets() {
+    check_touch_settings((432, 1200), SafeArea::default());
+    check_touch_settings(
+        (446, 1160),
+        SafeArea {
+            left: 12,
+            top: 24,
+            right: 8,
+            bottom: 10,
+        },
+    );
+}
+
+fn check_touch_settings(size: (u32, u32), safe: SafeArea) {
+    for lang in ["en", "ru", "ja"] {
+        for overlay in [true, false] {
+            let mut r = settings_fixture(lang, size, overlay);
+            r.safe = safe;
+            r.lay = window_layout(safe, size, 2.75, true, false);
+            let tabs = r.model.tabs();
+            assert_eq!(tabs.contains(&crate::settings::Group::Touch), overlay);
+            for (tab, group) in tabs.into_iter().enumerate() {
+                let case = format!("{size:?}, {safe:?}, {lang}, overlay={overlay}, {group:?}");
+                let tag = check_touch_tabs(&mut r, tab, &case);
+                r.tap(tag);
+                assert_eq!(r.model.tab(), tab, "{case}");
+                check_touch_and_key_rows(&mut r, tag, &case);
+            }
+        }
+    }
+}
+
+fn check_settings_hits(r: &Rig, scene: &Scene, case: &str) {
+    let [x, y, w, h] = r.safe.rect(r.size.0, r.size.1).map(|v| v / scene.scale);
+    let safe = Rect::new(x, y, w, h);
+    let list = settings_viewport(scene);
+    let dp = scene.scale / r.lay.density;
+    assert!(
+        inside(list, safe),
+        "{case}, viewport {list:?} outside {safe:?}"
+    );
+    assert!(
+        list.h * dp >= 47.99,
+        "{case}, viewport is only {:.2} dp tall",
+        list.h * dp
+    );
+    for (i, hit) in scene.hits.iter().enumerate() {
+        let rect = hit.rect;
+        assert!(inside(rect, safe), "{case}, {hit:?} outside {safe:?}");
+        match hit.tag {
+            settings::LIST => continue,
+            settings::PAGE_UP | settings::PAGE_DOWN => {
+                assert!(inside(rect, list), "{case}, {hit:?}");
+            }
+            code => {
+                assert!(rect.h * dp >= 47.99, "{case}, {hit:?}");
+                match settings::row_index(code) {
+                    Some(_) => assert!(inside(rect, list), "{case}, {hit:?}"),
+                    None => assert!(!overlap(rect, list), "{case}, {hit:?}"),
+                }
+                if code & 0xff != 0 && code & 0xff != TRACK_TAG
+                    || settings::tab_index(code).is_some()
+                    || code == settings::BACK
+                {
+                    assert!(
+                        rect.w * dp >= 47.99,
+                        "{case}, {hit:?} is only {:.2} dp wide",
+                        rect.w * dp
+                    );
                 }
             }
+        }
+        for other in &scene.hits[..i] {
+            if other.tag == settings::LIST
+                || settings::row_index(hit.tag).is_some() && other.tag == hit.tag & !0xff
+            {
+                continue;
+            }
+            assert!(
+                !overlap(rect, other.rect),
+                "{case}, {hit:?} overlaps {other:?}"
+            );
         }
     }
 }
 
 fn check_touch_tabs(r: &mut Rig, tab: usize, case: &str) -> u32 {
     let scene = r.settings_frame(0.0);
-    let viewport = Rect::new(
-        0.0,
-        0.0,
-        r.size.0 as f32 / scene.scale,
-        r.size.1 as f32 / scene.scale,
-    );
-    let list = settings_viewport(&scene);
-    assert!(inside(list, viewport), "{case}, {list:?}");
+    check_settings_hits(r, &scene, case);
     let regions: Vec<_> = scene
         .hits
         .iter()
@@ -692,17 +779,8 @@ fn check_touch_tabs(r: &mut Rig, tab: usize, case: &str) -> u32 {
         .collect();
     let dp = scene.scale / r.lay.density;
     assert_eq!(regions.len(), r.model.tabs().len(), "{case}");
-    for (i, region) in regions.iter().enumerate() {
+    for region in &regions {
         let rect = region.rect;
-        assert!(
-            inside(rect, viewport) && !overlap(rect, list),
-            "{case}, {rect:?}"
-        );
-        assert!(rect.w.min(rect.h) * dp >= 47.99, "{case}, {rect:?}");
-        assert!(
-            regions[..i].iter().all(|other| !overlap(rect, other.rect)),
-            "{case}"
-        );
         let labels: Vec<_> = scene
             .cmds
             .iter()
@@ -753,14 +831,8 @@ fn check_touch_and_key_rows(r: &mut Rig, tab: u32, case: &str) {
             .iter()
             .find(|h| h.tag == tag)
             .unwrap_or_else(|| panic!("{case}, row {row}"));
-        assert!(
-            inside(region.rect, settings_viewport(&scene)),
-            "{case}, {region:?}"
-        );
-        assert!(
-            region.rect.h * scene.scale / r.lay.density >= 47.99,
-            "{case}, {region:?}"
-        );
+        check_settings_hits(r, &scene, case);
+        check_setting_control(r, &scene, row, case);
         let at = PhysicalPosition::new(
             f64::from((region.rect.x + 1.0) * scene.scale),
             f64::from((region.rect.y + region.rect.h * 0.5) * scene.scale),
@@ -779,7 +851,29 @@ fn check_touch_and_key_rows(r: &mut Rig, tab: u32, case: &str) {
             scene.hits.iter().any(|h| h.tag == settings::row_tag(row)),
             "{case}, row {row}"
         );
+        check_settings_hits(r, &scene, case);
+        check_setting_control(r, &scene, row, case);
         r.model.apply(Input::Nav(Nav::Down));
+    }
+}
+
+fn check_setting_control(r: &Rig, scene: &Scene, row: usize, case: &str) {
+    let keys = r.model.keys();
+    let Some(key) = keys.get(row) else { return };
+    let base = settings::row_tag(row);
+    let codes: Vec<_> = scene
+        .hits
+        .iter()
+        .filter_map(|h| (h.tag & !0xff == base && h.tag != base).then_some(h.tag & 0xff))
+        .collect();
+    let ctl = r.model.store.ctl(key, r.model.store.lang());
+    match ctl {
+        Ctl::Slider { .. } => assert_eq!(codes, [TRACK_TAG, LESS, MORE], "{case}, {key}"),
+        Ctl::Choices { words, .. } => assert!(
+            codes == [LESS, MORE] || codes.iter().copied().eq(PICK..PICK + words.len() as u32),
+            "{case}, {key}, {codes:?}"
+        ),
+        _ => assert!(codes.is_empty(), "{case}, {key}, {codes:?}"),
     }
 }
 
