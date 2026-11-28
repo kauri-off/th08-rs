@@ -1,3 +1,5 @@
+//! Scene layout for the pause card, confirms and game settings.
+
 use super::{
     Ask, Ctl, Hit, Item, Layout, MenuModel, MenuState, Modality, Shape, Words, card_help,
     hint_items, item_ctl, sentence,
@@ -10,6 +12,7 @@ use th08_ui::text::{Measure, wrap_lines};
 #[cfg(all(feature = "ui-check", not(target_arch = "wasm32")))]
 pub mod check;
 pub(super) mod pointer;
+pub(super) mod settings;
 
 const PANEL: Color = Color::rgb(23, 12, 13);
 const EDGE: Color = Color::rgb(90, 64, 56);
@@ -42,6 +45,9 @@ fn tag(item: Item, control: u32) -> u32 {
 }
 
 fn target(tag: u32, model: &MenuModel) -> Option<Hit> {
+    if model.page() == crate::menu_model::Page::Settings {
+        return settings::row_index(tag).map(Hit::Row);
+    }
     match (model.ask(), tag) {
         (Some(_), KEEP | ACCEPT) => Some(Hit::Yes(tag == ACCEPT)),
         (None, KEEP | ACCEPT) | (Some(_), _) => None,
@@ -400,7 +406,7 @@ impl Row {
         let primary = it == Item::Resume && card.metrics.lay.touch && !card.model.bar() && active;
         let hover = card.model.hovered() == Some(Hit::Item(it)) && active;
         let pressed = card.pressed(tag(it, ROW)) && active;
-        marker(s, band, keyed, primary, hover, pressed, card.shape);
+        card.marker(s, band, keyed, primary, hover, pressed, 1.0);
         if active {
             s.hit(band, tag(it, ROW));
         }
@@ -438,39 +444,13 @@ impl Row {
         let x = strip.x + self.value_x;
         let top = if self.stacked { ly + label_h + 2.0 } else { y };
         let rect = Rect::new(x, top, strip.w - self.value_x, y + h - top);
-        card.control(s, it, self.value, rect, active);
-    }
-}
-
-fn marker(
-    s: &mut Scene,
-    r: Rect,
-    keyed: bool,
-    primary: bool,
-    hover: bool,
-    pressed: bool,
-    shape: Shape,
-) {
-    if keyed || primary || hover || pressed {
-        let tint = if pressed { PRESSED } else { BAND };
-        s.rect(
-            r,
-            if shape == Shape::Column {
-                tint.fade(0.8)
-            } else {
-                tint
-            },
-        );
-    }
-    if keyed || primary {
-        s.rect(
-            Rect::new(
-                r.x,
-                r.y + r.h * 0.2,
-                if keyed { 4.0 } else { 5.0 },
-                r.h * 0.6,
-            ),
-            ACCENT,
+        card.control(
+            s,
+            tag(it, ROW),
+            self.value,
+            rect,
+            if active { 1.0 } else { 0.3 },
+            active,
         );
     }
 }
@@ -492,6 +472,39 @@ struct Card<'a, 'b> {
 }
 
 impl Card<'_, '_> {
+    #[expect(clippy::too_many_arguments, reason = "independent marker states")]
+    fn marker(
+        &self,
+        s: &mut Scene,
+        r: Rect,
+        keyed: bool,
+        primary: bool,
+        hover: bool,
+        pressed: bool,
+        opacity: f32,
+    ) {
+        if keyed || primary || hover || pressed {
+            let tint = if pressed { PRESSED } else { BAND };
+            let alpha = if self.shape == Shape::Column {
+                0.8
+            } else {
+                1.0
+            };
+            s.rect(r, tint.fade(alpha * opacity));
+        }
+        if keyed || primary {
+            s.rect(
+                Rect::new(
+                    r.x,
+                    r.y + r.h * 0.2,
+                    if keyed { 4.0 } else { 5.0 },
+                    r.h * 0.6,
+                ),
+                ACCENT.fade(opacity),
+            );
+        }
+    }
+
     fn pressed(&self, row: u32) -> bool {
         self.model.modality() == Modality::Touch
             && self
@@ -534,7 +547,7 @@ impl Card<'_, '_> {
         });
     }
 
-    fn control(&self, s: &mut Scene, it: Item, value: Value, r: Rect, active: bool) {
+    fn control(&self, s: &mut Scene, base: u32, value: Value, r: Rect, opacity: f32, active: bool) {
         let Value {
             control,
             cell,
@@ -545,7 +558,7 @@ impl Card<'_, '_> {
         } else {
             r.h
         };
-        let opacity = if active { 1.0 } else { 0.3 };
+        let settings = self.model.page() == crate::menu_model::Page::Settings;
         let ink = |c: Color| c.fade(opacity);
         let label = |s: &mut Scene, word: &str, rect, selected| {
             self.text(
@@ -576,7 +589,7 @@ impl Card<'_, '_> {
             });
         };
         let left = Rect::new(r.x, r.y, cell, button_h);
-        let right = Rect::new(r.x + r.w - cell, r.y, cell, button_h);
+        let mut right = Rect::new(r.x + r.w - cell, r.y, cell, button_h);
         let mid = Rect::new(r.x + cell, r.y, (r.w - cell * 2.0).max(1.0), button_h);
         match control {
             Control::None => return,
@@ -585,12 +598,16 @@ impl Card<'_, '_> {
                 selected,
                 widths: Some(widths),
             } => {
-                let mut x = r.x + r.w - widths.iter().sum::<f32>();
+                let mut x = if settings {
+                    r.x
+                } else {
+                    r.x + r.w - widths.iter().sum::<f32>()
+                };
                 for (i, (word, w)) in words.iter().zip(widths).enumerate() {
                     let rect = Rect::new(x, r.y, w, r.h);
                     label(s, word, rect, Some(i) == selected);
                     if active {
-                        s.hit(rect, tag(it, PICK + u32::try_from(i).unwrap_or_default()));
+                        s.hit(rect, base | (PICK + u32::try_from(i).unwrap_or_default()));
                     }
                     x += w;
                 }
@@ -615,12 +632,21 @@ impl Card<'_, '_> {
                 } else {
                     let num_w = (self.measure.width(&text, Face::Sans, size * 0.85) + 8.0)
                         .min(mid.w * 0.42);
+                    let after = settings && !self.metrics.lay.touch;
+                    if after {
+                        right.x -= num_w;
+                    }
                     (
                         Rect {
                             w: mid.w - num_w,
                             ..mid
                         },
-                        Rect::new(mid.x + mid.w - num_w, mid.y, num_w, mid.h),
+                        Rect::new(
+                            mid.x + mid.w - num_w + if after { cell } else { 0.0 },
+                            mid.y,
+                            num_w,
+                            mid.h,
+                        ),
                     )
                 };
                 self.track(s, track, frac, opacity);
@@ -641,7 +667,7 @@ impl Card<'_, '_> {
                             h: height,
                             ..track
                         },
-                        tag(it, TRACK_TAG),
+                        base | TRACK_TAG,
                     );
                 }
             }
@@ -649,8 +675,8 @@ impl Card<'_, '_> {
         arrow(s, left, Dir::Left);
         arrow(s, right, Dir::Right);
         if active {
-            s.hit(left, tag(it, LESS));
-            s.hit(right, tag(it, MORE));
+            s.hit(left, base | LESS);
+            s.hit(right, base | MORE);
         }
     }
 
@@ -813,15 +839,7 @@ impl Card<'_, '_> {
             let lit = self.model.hovered() == Some(Hit::Yes(yes));
             let safe = !yes && self.model.modality() == Modality::Touch;
             let r = strip.band_at(y, h);
-            marker(
-                s,
-                r,
-                keyed,
-                false,
-                lit || safe,
-                self.pressed(tag),
-                self.shape,
-            );
+            self.marker(s, r, keyed, false, lit || safe, self.pressed(tag), 1.0);
             s.hit(r, tag);
             let ty = y + (h - text.height()) / 2.0;
             text.draw(

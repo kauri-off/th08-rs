@@ -33,6 +33,7 @@ pub enum CtlOut {
 #[derive(Clone, Copy)]
 pub(crate) struct LiveRows {
     touch: bool,
+    scene: bool,
 }
 
 // A row's value, typed by the entry's `Kind`; "" / None = unset. `text` is the port.cfg / `Settings` value text.
@@ -284,7 +285,10 @@ impl SettingsStore {
     pub fn port_menu(s: &Settings, touch: bool) -> Self {
         let mut m = Self::new(s);
         m.dev = false;
-        m.live = Some(LiveRows { touch });
+        m.live = Some(LiveRows {
+            touch,
+            scene: s.scene_ui,
+        });
         m
     }
 
@@ -297,9 +301,21 @@ impl SettingsStore {
             Group::Touch,
             Group::Language,
         ];
-        FIRST
+        const SCENE: [Group; 5] = [
+            Group::Touch,
+            Group::Sound,
+            Group::Display,
+            Group::Language,
+            Group::Accessibility,
+        ];
+        let order = if self.live.is_some_and(|l| l.scene) {
+            &SCENE
+        } else {
+            &FIRST
+        };
+        order
             .iter()
-            .chain(Group::ALL.iter().filter(|g| !FIRST.contains(g)))
+            .chain(Group::ALL.iter().filter(|g| !order.contains(g)))
             .copied()
             .filter(|&g| !self.live_rows(g).is_empty())
             .collect()
@@ -308,7 +324,24 @@ impl SettingsStore {
     // Keys of the shown rows of group `g`, in table order.
     pub fn live_rows(&self, g: Group) -> Vec<&'static str> {
         (0..self.rows.len())
-            .filter(|&i| self.rows[i].e.group == g && self.shown(i))
+            .filter(|&i| {
+                self.shown(i) && {
+                    let e = self.rows[i].e;
+                    let section = if self.live.is_some_and(|l| l.scene) {
+                        match e.key {
+                            "pause_unfocused"
+                            | "input_display"
+                            | "input_display_opacity"
+                            | "screenshot_size" => Group::Accessibility,
+                            "brightness" | "color_filter" => Group::Display,
+                            _ => e.group,
+                        }
+                    } else {
+                        e.group
+                    };
+                    section == g
+                }
+            })
             .map(|i| self.rows[i].e.key)
             .collect()
     }

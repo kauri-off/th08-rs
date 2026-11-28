@@ -110,6 +110,7 @@ pub enum Input {
     Press,
     Drag { dy: f32, dt: f32 },
     Release,
+    Disarm,
     Frame { dt: f32 },
     // Keeps the key-focused row in view and the scroll in range.
     Settle,
@@ -470,9 +471,15 @@ impl MenuModel {
                 }
                 self.hover = self.next.take();
             }
-            Input::Geometry(g) => self.list = g,
+            Input::Geometry(g) => {
+                if g != self.list {
+                    self.list = g;
+                    self.settle(self.bar());
+                }
+            }
             Input::Wheel { dy } => self.scroll -= dy,
             Input::Press => self.fling = 0.0,
+            Input::Disarm => self.armed = false,
             Input::Drag { dy, dt } => {
                 self.fling = 0.0;
                 self.dragging = true;
@@ -499,7 +506,7 @@ impl MenuModel {
                     }
                 }
             }
-            Input::Settle => self.settle(),
+            Input::Settle => self.settle(self.moved && self.bar()),
             Input::Scrolled(v) => self.scroll = v,
             Input::ScrollTo(v) => {
                 self.scroll = v;
@@ -521,7 +528,7 @@ impl MenuModel {
         let shown = self.shown();
         let handled = if self.page == Page::Settings {
             self.page = Page::Card;
-            self.set_scroll(self.scroll);
+            self.cancel_drag();
             self.item = Item::Settings;
             self.armed = false;
             true
@@ -574,16 +581,15 @@ impl MenuModel {
             .unwrap_or(tops[n - 1])
     }
 
-    fn settle(&mut self) {
-        if let (true, Cursor::Row(r)) = (self.moved, self.cursor) {
+    fn settle(&mut self, reveal: bool) {
+        if let (true, Cursor::Row(r)) = (reveal, self.cursor) {
             let tops = &self.list.tops;
             if r + 1 < tops.len() {
                 let (ft, fb) = (tops[r], tops[r + 1]);
-                let n = tops.len() - 1;
                 if ft < self.scroll {
                     self.scroll = ft;
                 } else if fb > self.scroll + self.list.height {
-                    self.scroll = tops[..n]
+                    self.scroll = tops[..=r]
                         .iter()
                         .copied()
                         .find(|&t| fb - t <= self.list.height)
@@ -591,7 +597,11 @@ impl MenuModel {
                 }
             }
         }
-        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+        let max = self.max_scroll();
+        self.scroll = self.scroll.clamp(0.0, max);
+        if (self.scroll == 0.0 && self.fling < 0.0) || (self.scroll == max && self.fling > 0.0) {
+            self.fling = 0.0;
+        }
     }
 
     fn clamp_page(&mut self) {
