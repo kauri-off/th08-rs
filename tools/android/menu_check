@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: tools/android/menu_check [OUT_DIR] — the in-game menu on an emulator: each touch or key input must present its screen. Run as a q emu job.
+# usage: tools/android/menu_check [OUT_DIR] — the in-game menu on an emulator: each touch or key input must present its screen. Run as a q emu job. SCENE_SCROLL=1: focused Scene drag and coast with offsets.
 # Needs the game files (TH08_DIR, else TH08_GAME_SRC in packaging/local/local.env); without them it skips (exit 0; TH08_REQUIRE_DATA=1: exit 1). PROBE=1: screenshots only.
 set -u
 cd "$(dirname "$0")/../.." || exit 1
@@ -19,10 +19,13 @@ flock -x "$lock" || exit 1
 SETTINGS="300 667" TAB="220 383" BACK="220 105" RETRY="300 826" KEEP="300 826" RESUME="300 525"
 SDK=${ANDROID_SDK:-$HOME/.local/share/android-sdk/Sdk}; A="$SDK/platform-tools/adb -s emulator-$QEMU_PORT"; PKG=org.th08.port.debug
 export TARGETS=x86_64
+if [[ ${SCENE_SCROLL:-} == 1 ]]; then
+  export TH08_ANDROID_PROFILE=dev
+fi
 unset DATA PACKED
 if [[ -f $SRC/th08.pak ]]; then export PACKED=$SRC; else export DATA=$SRC; fi
 tools/android/run_debug.sh build || exit 1
-env -u WAYLAND_DISPLAY "$SDK/emulator/emulator" -avd th08dbg -port "$QEMU_PORT" -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$D/emu.log" 2>&1 &
+env -u DISPLAY -u WAYLAND_DISPLAY "$SDK/emulator/emulator" -avd th08dbg -port "$QEMU_PORT" -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$D/emu.log" 2>&1 &
 E=$!; LOGCAT=
 trap '[[ -n $LOGCAT ]] && kill $LOGCAT 2>/dev/null; kill $E 2>/dev/null' EXIT
 $A wait-for-device; until [[ $($A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do sleep 2; done
@@ -44,21 +47,56 @@ expect_input() {
   echo "FAIL $config: no frame for '$pat' after input $*"; fail=1; shot "fail_${config}_${pat//[^a-z]/_}"; return 1
 }
 expect_tap() { expect_input "$3" tap "$1" "$2"; }
-for config in egui slint scene scene_slint; do
+configs=(egui slint scene scene_slint)
+if [[ ${SCENE_SCROLL:-} == 1 ]]; then
+  configs=(scene_slint)
+fi
+for config in "${configs[@]}"; do
   ui=$config settings_ui=$config flags=
   case $config in
     slint) flags=slint_ui=on ;;
-    scene) settings_ui=egui; flags=scene_ui=on ;;
-    scene_slint) ui=scene; settings_ui=slint; flags='scene_ui=on\nslint_ui=on' ;;
+    scene) flags=scene_ui=on ;;
+    scene_slint) ui=scene; settings_ui=scene; flags='scene_ui=on\nslint_ui=on' ;;
   esac
   $A shell am force-stop $PKG; $A logcat -c
   log=$D/$config.log; $A logcat -v brief -s th08:I RustStdoutStderr:I AndroidRuntime:E ActivityManager:E > "$log" & LOGCAT=$!
   $A shell am start -n $PKG/org.th08.port.LauncherActivity; sleep 12
+  if [[ ${SCENE_SCROLL:-} == 1 ]]; then
+    flags+='\nstage=1\ninvuln=on\ntouch=on'
+  fi
   if [[ -n $flags ]]; then
     $A shell run-as $PKG sh -c "'i=0; while [ \$i -lt 120 ]; do printf \"$flags\\n\" > files/launch.cfg; i=\$((i+1)); sleep 0.05; done'" &
     sleep 1
   fi
   $A shell input tap 907 2011; sleep 22
+  if [[ ${SCENE_SCROLL:-} == 1 ]]; then
+    expect_input 'menu-open cold ui=scene' gamepad keyevent KEYCODE_BUTTON_SELECT || exit 1
+    $A shell input keyboard keyevent KEYCODE_DPAD_DOWN KEYCODE_DPAD_DOWN
+    expect_input 'card>settings ui=scene' keyboard keyevent KEYCODE_ENTER || exit 1
+    expect_input 'tab ui=scene' keyboard keyevent KEYCODE_E || exit 1
+    expect_input 'tab ui=scene' keyboard keyevent KEYCODE_E || exit 1
+    $A shell wm size 720x1920 || exit 1
+    sleep 3
+    read -r x y w h < <(sed -nE 's/.*scene settings: tab=2 offset=0.00 phase=idle viewport=([0-9]+),([0-9]+),([0-9]+),([0-9]+).*/\1 \2 \3 \4/p' "$log" | tail -1)
+    [[ -n ${h:-} ]] || { echo 'FAIL: no Scene Picture viewport'; exit 1; }
+    $A shell input touchscreen swipe "$((x+w/5))" "$((y+h/2))" "$((x+w/5))" "$((y+h/2-90))" 230 || exit 1
+    sleep 3
+    sed -n 's/.*scene settings: tab=2 /tab=2 /p' "$log" | tee "$D/offsets.txt"
+    awk '
+      {
+        split($2, a, "="); offset = a[2] + 0
+        if ($3 == "phase=idle" && offset == 0) before = 1
+        if (before && $3 == "phase=drag" && offset > 0) drag = offset
+        if (drag && $3 == "phase=coast" && offset > drag) coast = offset
+        if (coast && $3 == "phase=idle" && offset > 0) settled = 1
+      }
+      END { exit !settled }
+    ' "$D/offsets.txt" || { echo 'FAIL: expected zero, drag, coast and settled offsets'; exit 1; }
+    expect_input 'settings>card ui=scene' keyboard keyevent KEYCODE_X || exit 1
+    grep -E 'panic|FATAL|ANR in' "$log" && exit 1
+    echo "Scene Settings emulator drag PASS ($D/offsets.txt)"
+    exit 0
+  fi
   # Through the title and select screens before the attract demo starts: the demo's card has no Retry.
   for i in {1..7}; do $A shell input tap 2239 803; sleep 1.8; done
   sleep 8
@@ -76,7 +114,12 @@ for config in egui slint scene scene_slint; do
   grep -Eq "menu-open (cold|warm) ui=$ui " "$log" || { echo "FAIL $config: no menu-open frame on $ui"; fail=1; }
   expect_tap $SETTINGS "card>settings ui=$settings_ui"; sleep 1; shot ${config}_settings
   expect_tap $TAB "tab ui=$settings_ui"; sleep 1; shot ${config}_tab
-  expect_tap $BACK "settings>card ui=$ui"; sleep 1
+  if [[ $ui == scene ]]; then
+    expect_input "settings>card ui=$ui" keyboard keyevent KEYCODE_X
+  else
+    expect_tap $BACK "settings>card ui=$ui"
+  fi
+  sleep 1
   if [[ $ui == scene ]]; then
     for key in KEYCODE_X KEYCODE_DEL KEYCODE_BUTTON_B; do
       expect_tap $SETTINGS "card>settings ui=$settings_ui" || break

@@ -110,6 +110,7 @@ pub enum Input {
     Press,
     Drag { dy: f32, dt: f32 },
     Release,
+    Disarm,
     Frame { dt: f32 },
     // Keeps the key-focused row in view and the scroll in range.
     Settle,
@@ -473,6 +474,7 @@ impl MenuModel {
             Input::Geometry(g) => self.list = g,
             Input::Wheel { dy } => self.scroll -= dy,
             Input::Press => self.fling = 0.0,
+            Input::Disarm => self.armed = false,
             Input::Drag { dy, dt } => {
                 self.fling = 0.0;
                 self.dragging = true;
@@ -521,7 +523,7 @@ impl MenuModel {
         let shown = self.shown();
         let handled = if self.page == Page::Settings {
             self.page = Page::Card;
-            self.set_scroll(self.scroll);
+            self.cancel_drag();
             self.item = Item::Settings;
             self.armed = false;
             true
@@ -591,7 +593,11 @@ impl MenuModel {
                 }
             }
         }
-        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+        let max = self.max_scroll();
+        self.scroll = self.scroll.clamp(0.0, max);
+        if (self.scroll == 0.0 && self.fling < 0.0) || (self.scroll == max && self.fling > 0.0) {
+            self.fling = 0.0;
+        }
     }
 
     fn clamp_page(&mut self) {

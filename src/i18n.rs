@@ -245,6 +245,8 @@ pub const UI: &[(&str, &str)] = &[
     ("help_quit", "End this run and go back to the title screen."),
     ("help_keep", "Go back to the pause menu."),
     ("help_play", "Start the game with these settings."),
+    ("settings_picture", "Picture"),
+    ("settings_advanced", "Advanced"),
     ("reset_page", "Reset this page…"),
     ("reset_page_ask", "Reset this page? Press again"),
     (

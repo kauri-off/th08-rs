@@ -1,3 +1,5 @@
+//! Input, layout and GPU allocation checks for the in-game Scene menu.
+
 use super::*;
 use crate::menu_model::{Nav, Page, VOLUME};
 use winit::event::{ElementState, MouseButton};
@@ -242,9 +244,305 @@ fn card_confirm_card_makes_no_gpu_objects() {
             }
         }
     }
+    let mut scroll_frames = 0;
+    for lang in ["en", "ja", "ru"] {
+        let mut r = settings_rig(lang);
+        let scene = r.settings_frame(0.0);
+        gesture(
+            &mut r,
+            &scene,
+            center(&scene, settings::row_tag(0)),
+            0.0,
+            -54.0,
+        );
+        let mut offset = r.model.scroll();
+        let mut moved = 0;
+        for _ in 0..120 {
+            let scene = r.settings_frame(0.016);
+            assert!(!r.model.animating() || r.model.scroll() > offset);
+            if r.model.scroll() != offset {
+                moved += 1;
+                offset = r.model.scroll();
+            }
+            let mut enc = gfx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            gfx.draw_scene(&scene, &view, size, &mut enc);
+            gfx.queue.submit([enc.finish()]);
+            assert_eq!(gfx.scene_renderer().unwrap().dropped_glyphs(), 0);
+            if !r.model.animating() {
+                break;
+            }
+        }
+        assert!(moved >= 2);
+        assert!(!r.model.animating());
+        scroll_frames += moved;
+    }
+    eprintln!("Scene Settings GPU gate: {scroll_frames} changing scroll offsets");
     gfx.device
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
     assert_eq!(gfx.scene_renderer().unwrap().made(), before);
     eprintln!("Scene card GPU gate: {frames} frames, zero creations, zero dropped glyphs");
+}
+
+fn settings_rig(lang: &str) -> Rig {
+    let mut s = Settings::default();
+    s.scene_ui = true;
+    s.set_from(crate::settings::Origin::Cli, "language", lang)
+        .unwrap();
+    let shot = Shot {
+        touch: true,
+        density: 2.75,
+        settings: Some(1),
+        ..Shot::default()
+    };
+    Rig::new(&s, (1920, 720), SafeArea::default(), &shot)
+}
+
+fn gesture(rig: &mut Rig, scene: &Scene, from: PhysicalPosition<f64>, dx: f64, dy: f64) {
+    let now = web_time::Instant::now();
+    let to = PhysicalPosition::new(from.x + dx, from.y + dy);
+    for (i, (phase, at)) in [
+        (TouchPhase::Started, from),
+        (TouchPhase::Moved, to),
+        (TouchPhase::Ended, to),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.pointer.event_at(
+            &touch(phase, at),
+            Some(scene),
+            &mut rig.model,
+            now + std::time::Duration::from_millis(16 * i as u64),
+        );
+    }
+}
+
+#[test]
+fn settings_scroll_redraws_without_more_input_and_track_drag_changes_only_the_value() {
+    let mut r = settings_rig("en");
+    assert_eq!(r.model.keys()[0], VOLUME);
+    let before = r.model.live_values();
+    let first = r.settings_frame(0.0);
+    let track = settings::row_tag(0) | TRACK_TAG;
+    let at = center(&first, track);
+    let moved = PhysicalPosition::new(at.x, at.y - f64::from(first.scale * 46.0));
+    let now = web_time::Instant::now();
+    r.model.take_frame();
+    r.pointer.event_at(
+        &touch(TouchPhase::Started, at),
+        Some(&first),
+        &mut r.model,
+        now,
+    );
+    r.model.take_frame();
+    r.pointer.event_at(
+        &touch(TouchPhase::Moved, moved),
+        Some(&first),
+        &mut r.model,
+        now + std::time::Duration::from_millis(16),
+    );
+    assert!(r.model.take_frame());
+    assert!(r.model.scroll() > 40.0);
+    assert!(!r.model.animating());
+    let during = r.settings_frame(0.0);
+    assert_ne!(first.cmds, during.cmds);
+    let offset = r.model.scroll();
+    r.pointer.event_at(
+        &touch(TouchPhase::Ended, moved),
+        Some(&during),
+        &mut r.model,
+        now + std::time::Duration::from_millis(32),
+    );
+    assert!(r.model.take_frame());
+    let coast = r.settings_frame(0.016);
+    assert!(r.model.scroll() > offset);
+    assert_ne!(during.cmds, coast.cmds);
+    assert_eq!(r.model.live_values(), before);
+
+    r.model.apply(Input::ScrollTo(0.0));
+    let scene = r.settings_frame(0.0);
+    r.model.take_frame();
+    gesture(&mut r, &scene, center(&scene, track), -48.0, 0.0);
+    assert!(r.model.take_frame());
+    assert_eq!(r.model.scroll(), 0.0);
+    assert!(!r.model.animating());
+    assert_ne!(r.model.live_values(), before);
+    assert_ne!(r.settings_frame(0.0).cmds, scene.cmds);
+    assert!(!r.model.take_frame());
+}
+
+#[test]
+fn settings_wheel_tabs_and_keys_reveal_rows_inside_the_viewport() {
+    let mut r = settings_rig("ru");
+    let scene = r.settings_frame(0.0);
+    let list = scene
+        .hits
+        .iter()
+        .find(|h| h.tag == settings::LIST)
+        .unwrap()
+        .rect;
+    r.event(
+        &WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: center(&scene, settings::LIST),
+        },
+        &scene,
+    );
+    r.event(
+        &WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: winit::event::MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+                0.0,
+                -55.0 * f64::from(scene.scale),
+            )),
+            phase: TouchPhase::Moved,
+        },
+        &scene,
+    );
+    assert!(r.model.scroll() > 0.0);
+    let page = r.settings_frame(0.0);
+    assert!(
+        page.cmds
+            .iter()
+            .any(|c| matches!(c, Cmd::PushClip(r) if r.y == list.y && r.h == list.h))
+    );
+    assert!(
+        page.hits
+            .iter()
+            .filter(|h| settings::row_index(h.tag).is_some())
+            .all(|h| inside(h.rect, list))
+    );
+    let count = r.model.keys().len();
+    for _ in 0..=count {
+        r.model.apply(Input::Nav(Nav::Down));
+    }
+    let page = r.settings_frame(0.0);
+    assert_eq!(r.model.cursor(), crate::menu_model::Cursor::Row(count));
+    assert!(page.hits.iter().any(|h| h.tag == settings::row_tag(count)));
+    r.model.apply(Input::Nav(Nav::NextTab));
+    assert_eq!(r.model.tab(), 2);
+    assert_eq!(r.model.scroll(), 0.0);
+    assert!(r.model.take_frame());
+    let page = r.settings_frame(0.0);
+    assert!(page.hits.iter().any(|h| h.tag == settings::row_tag(0)));
+}
+
+#[test]
+fn settings_scroll_stops_at_bounds_or_when_interrupted() {
+    for interrupt in ["press", "tab", "back", "blur", "bounds"] {
+        let mut r = settings_rig("ja");
+        let scene = r.settings_frame(0.0);
+        gesture(
+            &mut r,
+            &scene,
+            center(&scene, settings::row_tag(0)),
+            0.0,
+            -54.0,
+        );
+        assert!(r.model.animating());
+        match interrupt {
+            "press" => {
+                r.event(
+                    &touch(TouchPhase::Started, center(&scene, settings::LIST)),
+                    &scene,
+                );
+            }
+            "tab" => {
+                r.model.apply(Input::Nav(Nav::NextTab));
+            }
+            "back" => {
+                assert!(r.model.back());
+            }
+            "blur" => {
+                r.event(&WindowEvent::Focused(false), &scene);
+            }
+            "bounds" => {
+                for _ in 0..240 {
+                    r.settings_frame(0.016);
+                    if !r.model.animating() {
+                        break;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        let offset = r.model.scroll();
+        r.model.take_frame();
+        assert!(!r.model.animating(), "{interrupt}");
+        r.model.apply(Input::Frame { dt: 0.016 });
+        assert_eq!(r.model.scroll(), offset);
+        assert!(!r.model.take_frame());
+    }
+}
+
+#[test]
+fn settings_page_reset_and_pointer_tabs_update_without_another_event() {
+    use crate::settings::Group;
+    let mut r = settings_rig("en");
+    assert_eq!(
+        r.model.tabs(),
+        [
+            Group::Touch,
+            Group::Sound,
+            Group::Display,
+            Group::Language,
+            Group::Accessibility
+        ]
+    );
+    let all: Vec<_> = r
+        .model
+        .tabs()
+        .into_iter()
+        .flat_map(|g| r.model.store.live_rows(g))
+        .collect();
+    assert!(
+        r.model
+            .store
+            .live_keys()
+            .iter()
+            .all(|k| all.iter().filter(|x| *x == k).count() == 1)
+    );
+    let before = r.model.store.value_text(VOLUME);
+    r.settings_frame(0.0);
+    r.model.take_frame();
+    let less = settings::row_tag(0) | LESS;
+    assert!(r.tap(less).contains(&Effect::SettingsChanged));
+    assert!(r.model.take_frame());
+    assert_ne!(r.model.store.value_text(VOLUME), before);
+
+    for _ in 0..r.model.keys().len() {
+        if !r.scene().hits.iter().any(|h| h.tag == settings::PAGE_DOWN) {
+            break;
+        }
+        r.tap(settings::PAGE_DOWN);
+        r.settings_frame(0.0);
+    }
+    let reset = settings::row_tag(r.model.keys().len());
+    r.tap(reset);
+    assert!(r.model.armed());
+    assert!(r.tap(reset).contains(&Effect::SettingsChanged));
+    assert_eq!(r.model.store.value_text(VOLUME), before);
+    assert!(!r.model.armed());
+
+    let tab = r
+        .scene()
+        .hits
+        .iter()
+        .find(|h| settings::tab_index(h.tag) == Some(crate::menu_model::Target::Tab(2)))
+        .unwrap()
+        .tag;
+    r.model.take_frame();
+    r.tap(tab);
+    assert!(r.model.take_frame());
+    assert_eq!(r.model.tab(), 2);
+    assert_eq!(r.model.scroll(), 0.0);
+    assert!(r.model.keys().contains(&"color_filter"));
+    assert!(!r.model.keys().contains(&"screenshot_size"));
+    r.model.take_frame();
+    r.tap(settings::BACK);
+    assert_eq!(r.model.page(), Page::Card);
+    assert!(r.model.take_frame());
 }

@@ -1,3 +1,5 @@
+//! Scene test harness for layout, input and rendering.
+
 use super::super::{Effect, Input, Shot, ShotAsk, layout as window_layout, shot_texture};
 use super::*;
 use crate::settings::Settings;
@@ -47,6 +49,9 @@ impl Rig {
             pointer: pointer::Pointer::default(),
         };
         rig.model.set_context(rig.state().context(&lay));
+        if let Some(tab) = shot.settings {
+            rig.model.open_settings(tab);
+        }
         if let Some(ask) = shot.ask {
             rig.model.open_ask(match ask {
                 ShotAsk::Retry => Ask::Retry,
@@ -74,17 +79,40 @@ impl Rig {
     }
 
     pub fn scene(&self) -> Scene {
-        layout(
-            &self.model,
-            &Metrics {
-                lay: self.lay,
-                size: self.size,
-                safe: self.safe,
-                state: self.state(),
-                pressed: self.pointer.pressed(),
-            },
-            &self.shaper,
-        )
+        let metrics = Metrics {
+            lay: self.lay,
+            size: self.size,
+            safe: self.safe,
+            state: self.state(),
+            pressed: self.pointer.pressed(),
+        };
+        if self.model.page() == super::super::Page::Settings {
+            self.settings_layout()
+                .scene(&self.model, &metrics, &self.shaper)
+        } else {
+            layout(&self.model, &metrics, &self.shaper)
+        }
+    }
+
+    #[cfg(test)]
+    fn settings_frame(&mut self, dt: f32) -> Scene {
+        let page = self.settings_layout();
+        self.model.apply(Input::Geometry(page.geometry.clone()));
+        self.model.apply(Input::Frame { dt });
+        self.model.apply(Input::Settle);
+        self.model.set_moved(false);
+        let metrics = Metrics {
+            lay: self.lay,
+            size: self.size,
+            safe: self.safe,
+            state: self.state(),
+            pressed: self.pointer.pressed(),
+        };
+        page.scene(&self.model, &metrics, &self.shaper)
+    }
+
+    fn settings_layout(&self) -> settings::SettingsLayout {
+        settings::SettingsLayout::new(&self.model, self.lay, self.safe, self.size, &self.shaper)
     }
 
     fn event(&mut self, ev: &WindowEvent, scene: &Scene) -> Vec<Effect> {
