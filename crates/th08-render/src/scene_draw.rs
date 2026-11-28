@@ -221,6 +221,11 @@ impl SceneRenderer {
         &self.prep.shaper
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_fallback(&mut self, data: Option<&'static [u8]>) {
+        self.prep.set_fallback(data);
+    }
+
     fn upload(&mut self, queue: &wgpu::Queue) {
         if self.atlas.texture.width() != self.prep.atlas.size() {
             let side = self.prep.atlas.size();
