@@ -19,9 +19,10 @@ const MAX_ITEMS: usize = 5000;
 const MAX_TOTAL: u64 = 512 << 20;
 // Parallel requests of one download.
 const WORKERS: usize = 8;
-pub const BROWSER_FETCH_ROUNDS: usize = 40;
-// Leave rounds for repo lookup, auxiliary dependencies, asset fetches and the final retry.
-pub(crate) const MAX_LANGUAGE_LAYERS: usize = BROWSER_FETCH_ROUNDS - MAX_AUX_DEPTH - 8;
+// Room for asset requests, manifests and repository lookups.
+#[cfg(any(test, target_arch = "wasm32"))]
+const MAX_BROWSER_REQUESTS: usize = 4 * MAX_ITEMS;
+pub(crate) const MAX_LANGUAGE_LAYERS: usize = 24;
 const MAX_AUX_DEPTH: usize = 8;
 
 // Text inputs of the importer: stringdefs + themes at the patch root; jdiff and the three spell/music
@@ -178,15 +179,28 @@ impl Patch {
     }
 }
 
+#[derive(Debug)]
+struct Pending(String);
+
+impl std::fmt::Display for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GET {}: not fetched yet", self.0)
+    }
+}
+
+impl std::error::Error for Pending {}
+
 // Natively a blocking HTTPS agent. In the browser requests cannot block: `get` answers from the responses the page
 // fetched and records every other URL as pending; the page fetches those and runs the job again until none is left.
 pub struct Client {
     #[cfg(not(target_arch = "wasm32"))]
     agent: ureq::Agent,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    replay: bool,
+    #[cfg(any(test, target_arch = "wasm32"))]
     responses: Mutex<HashMap<String, Result<Vec<u8>, String>>>,
-    #[cfg(target_arch = "wasm32")]
-    pending: Mutex<std::collections::BTreeSet<String>>,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pending: Mutex<BTreeSet<String>>,
     // Repo id → base URL; `thpatch` is the server itself, others come from `repo.js` neighbours.
     repos: Mutex<HashMap<String, String>>,
     neighbours: Mutex<Option<Vec<String>>>,
@@ -208,37 +222,71 @@ impl Client {
                 .https_only(true)
                 .build()
                 .into(),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            replay: false,
+            #[cfg(any(test, target_arch = "wasm32"))]
             responses: Mutex::default(),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(test, target_arch = "wasm32"))]
             pending: Mutex::default(),
             repos: Mutex::new(repos),
             neighbours: Mutex::new(None),
         }
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn replay() -> Self {
+        Self {
+            replay: true,
+            ..Self::new()
+        }
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn get(&self, url: &str) -> Result<Vec<u8>> {
+        self.get_recorded(url)
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn get_recorded(&self, url: &str) -> Result<Vec<u8>> {
         match crate::lock(&self.responses).get(url) {
             Some(Ok(b)) => Ok(b.clone()),
             Some(Err(e)) => anyhow::bail!("GET {url}: {e}"),
             None => {
                 crate::lock(&self.pending).insert(url.to_string());
-                anyhow::bail!("GET {url}: not fetched yet")
+                Err(Pending(url.to_string()).into())
             }
         }
     }
 
-    // The URLs asked for since the last call that have no response yet.
-    #[cfg(target_arch = "wasm32")]
-    pub fn take_pending(&self) -> Vec<String> {
-        std::mem::take(&mut *crate::lock(&self.pending))
-            .into_iter()
-            .collect()
+    // Each batch must add answers, including terminal failures, before replaying the job.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub async fn fetch_rounds<T>(
+        &self,
+        mut job: impl FnMut() -> Result<T>,
+        mut fetch: impl AsyncFnMut(&[String]),
+    ) -> Result<T> {
+        loop {
+            let out = job();
+            let pending = std::mem::take(&mut *crate::lock(&self.pending));
+            if pending.is_empty() {
+                return out;
+            }
+            let urls: Vec<_> = pending.into_iter().collect();
+            anyhow::ensure!(
+                crate::lock(&self.responses).len() + urls.len() <= MAX_BROWSER_REQUESTS,
+                "translation download exceeds {MAX_BROWSER_REQUESTS} browser requests"
+            );
+            fetch(&urls).await;
+            let responses = crate::lock(&self.responses);
+            anyhow::ensure!(
+                urls.iter().all(|url| responses.contains_key(url)),
+                "browser translation fetch did not answer every request"
+            );
+        }
     }
 
     // A response fetched by the page: the body (at most `MAX_FILE` bytes) or the error.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub fn answer(&self, url: &str, r: Result<Vec<u8>, String>) {
         let r = r.and_then(|b| {
             if b.len() as u64 > MAX_FILE {
@@ -253,6 +301,10 @@ impl Client {
     // Up to three attempts: a phone's connection drops single requests of a parallel batch.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn get(&self, url: &str) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        if self.replay {
+            return self.get_recorded(url);
+        }
         let read = || {
             self.agent
                 .get(url)
@@ -296,9 +348,16 @@ impl Client {
         // thpatch's own mirror first: the base patches (nmlgc) live there.
         let mut list = list;
         list.sort_by_key(|u| !u.contains(".thpatch.net/"));
+        let mut pending = None;
         for u in list {
-            let Ok(b) = self.get(&format!("{u}repo.js")) else {
-                continue;
+            let b = match self.get(&format!("{u}repo.js")) {
+                Ok(b) => b,
+                Err(e) => {
+                    if e.is::<Pending>() {
+                        pending.get_or_insert(e);
+                    }
+                    continue;
+                }
             };
             let Ok(r) = json_object(&b, "repo.js") else {
                 continue;
@@ -309,6 +368,9 @@ impl Client {
                     return Ok(u);
                 }
             }
+        }
+        if let Some(e) = pending {
+            return Err(e);
         }
         anyhow::bail!("repo {id}: not among the thpatch neighbours")
     }
@@ -512,6 +574,7 @@ pub(crate) fn chain_with(
     }];
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut pending = None;
     while let Some(visit) = todo.pop() {
         let (repo, id, depth, required) = match visit {
             Visit::Enter {
@@ -555,6 +618,10 @@ pub(crate) fn chain_with(
         } else {
             match load(&repo, &id) {
                 Ok(patch) => (patch, depth),
+                Err(e) if e.is::<Pending>() => {
+                    pending.get_or_insert_with(|| e.context(format!("dependency {repo}/{id}")));
+                    continue;
+                }
                 Err(e) if !language => {
                     p.line(&format!("  dependency {repo}/{id}: {e:#}"));
                     continue;
@@ -575,7 +642,10 @@ pub(crate) fn chain_with(
             }
         }));
     }
-    Ok(out)
+    match pending {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
 }
 
 fn check_count(lang: &str, n: usize) -> Result<()> {
@@ -874,9 +944,243 @@ pub fn local_fonts(lang_dir: &Path) -> Fonts {
     Fonts { face, decls }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn ready<T>(future: impl Future<Output = T>) -> T {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(future).poll(&mut context) {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => panic!("test fetch suspended"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    const TEXT: &[u8] = br#"{"1":"Translated"}"#;
+    #[cfg(not(target_arch = "wasm32"))]
+    const SIBLINGS: usize = 14;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn install_fixture(url: &str, deep: bool) -> Vec<u8> {
+        const MIRROR: &str = "https://mirror.invalid/";
+        if url == format!("{SERVER}repo.js") {
+            assert!(deep);
+            return serde_json::to_vec(&serde_json::json!({"neighbors": [MIRROR]})).unwrap();
+        }
+        if url == format!("{MIRROR}repo.js") {
+            return br#"{"id":"mirror"}"#.to_vec();
+        }
+        let path = url
+            .strip_prefix(SERVER)
+            .or_else(|| url.strip_prefix(MIRROR))
+            .unwrap();
+        let (id, name) = path.split_once('/').unwrap();
+        let (prefix, n) = id.rsplit_once('-').unwrap();
+        let n: usize = n.parse().unwrap();
+        let root = id == "lang_step-0";
+        let has_text =
+            (prefix == "lang_step" && n + 1 == MAX_LANGUAGE_LAYERS) || prefix == "lang_extra";
+        let body = match name {
+            "patch.js" => {
+                let mut deps = Vec::new();
+                match prefix {
+                    "lang_step" => {
+                        if n + 1 < MAX_LANGUAGE_LAYERS {
+                            deps.push(format!("lang_step-{}", n + 1));
+                        }
+                        if root && deep {
+                            deps.extend((0..SIBLINGS).map(|i| format!("mirror/aux{i}-1")));
+                        } else if root {
+                            deps.extend((0..SIBLINGS).map(|i| format!("aux-{i}")));
+                        }
+                    }
+                    "aux" => deps.push(format!("thpatch/lang_extra-{n}")),
+                    "lang_extra" if deep => deps.push("thpatch/too_deep".into()),
+                    "lang_extra" => (),
+                    aux => {
+                        let i = aux.strip_prefix("aux").unwrap();
+                        assert!(url.starts_with(MIRROR));
+                        if n + 1 < MAX_AUX_DEPTH {
+                            deps.push(format!("{aux}-{}", n + 1));
+                        } else {
+                            deps.push(format!("thpatch/lang_extra-{i}"));
+                        }
+                    }
+                }
+                let mut meta = serde_json::json!({"dependencies": deps});
+                if deep && root {
+                    meta["fonts"] = serde_json::json!({"fixture.ttf": true});
+                }
+                meta
+            }
+            "files.js" if has_text => serde_json::json!({"th08/spells.js": crc32fast::hash(TEXT)}),
+            "files.js" if deep && root => serde_json::json!({
+                "th08.js": crc32fast::hash(br#"{"font":"Fixture"}"#),
+                "fixture.ttf": crc32fast::hash(b"font bytes")
+            }),
+            "files.js" => serde_json::json!({}),
+            "th08/spells.js" if has_text => return TEXT.to_vec(),
+            "th08.js" if deep && root => return br#"{"font":"Fixture"}"#.to_vec(),
+            "fixture.ttf" if deep && root => return b"font bytes".to_vec(),
+            _ => panic!("unexpected request for {path}"),
+        };
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn browser_install_fetches_text_after_wide_auxiliary_dependencies() {
+        for deep in [false, true] {
+            let c = Client::replay();
+            let dir = std::env::temp_dir().join(format!(
+                "th08-browser-install-{}-{deep}",
+                std::process::id()
+            ));
+            let mut rounds = 0;
+            let f = ready(c.fetch_rounds(
+                || crate::manage::fetch(&c, "lang_step-0", &dir, &crate::Stdout),
+                async |pending| {
+                    rounds += 1;
+                    for url in pending {
+                        c.answer(url, Ok(install_fixture(url, deep)));
+                    }
+                },
+            ))
+            .unwrap();
+            let bases: Vec<_> = f.layers[..f.layers.len() - 1]
+                .iter()
+                .map(|p| p.file_name().unwrap().to_str().unwrap())
+                .collect();
+            let expected: Vec<_> = (1..MAX_LANGUAGE_LAYERS)
+                .rev()
+                .map(|n| format!("lang_step-{n}"))
+                .chain((0..SIBLINGS).map(|n| format!("lang_extra-{n}")))
+                .collect();
+            assert_eq!(bases, expected);
+            assert_eq!(f.layers.last(), Some(&f.dir));
+            for layer in &f.layers[MAX_LANGUAGE_LAYERS - 1..f.layers.len() - 1] {
+                assert_eq!(
+                    crate::vfs::read(layer.join("th08/spells.js")).unwrap(),
+                    TEXT
+                );
+            }
+            if deep {
+                assert_eq!(
+                    f.fonts.face,
+                    Some(("thpatch/lang_step-0".into(), "Fixture".into()))
+                );
+                let font = f.fonts.decls[0].file.as_ref().unwrap();
+                assert_eq!(crate::vfs::read(font).unwrap(), b"font bytes");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+            let auxiliary_rounds = if deep { 2 + MAX_AUX_DEPTH } else { 2 };
+            assert_eq!(rounds, MAX_LANGUAGE_LAYERS + auxiliary_rounds + 1);
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn browser_chain_only_skips_terminal_auxiliary_errors() {
+        #[derive(Default)]
+        struct Lines(Mutex<Vec<String>>);
+
+        impl Progress for Lines {
+            fn line(&self, line: &str) {
+                crate::lock(&self.0).push(line.to_string());
+            }
+        }
+
+        for (id, response, reason, optional) in [
+            ("aux-0", Err("HTTP 404".into()), "HTTP 404", true),
+            ("aux-0", Ok(b"[".to_vec()), "patch.js", true),
+            ("lang_extra-0", Err("HTTP 404".into()), "HTTP 404", false),
+            ("lang_extra-0", Ok(b"[".to_vec()), "patch.js", false),
+            ("lang_step-1", Err("HTTP 404".into()), "HTTP 404", false),
+            ("lang_step-1", Ok(b"[".to_vec()), "patch.js", false),
+        ] {
+            let c = Client::replay();
+            let p = Lines::default();
+            let target = format!("{SERVER}{id}/patch.js");
+            let mut failed_requests = 0;
+            let result = ready(c.fetch_rounds(
+                || c.chain("lang_step-0", false, &p),
+                async |pending| {
+                    for url in pending {
+                        if *url == target {
+                            failed_requests += 1;
+                            c.answer(url, response.clone());
+                        } else {
+                            c.answer(url, Ok(install_fixture(url, false)));
+                        }
+                    }
+                },
+            ));
+            assert_eq!(failed_requests, 1);
+            if optional {
+                let chain = result.unwrap();
+                assert!(
+                    !chain
+                        .iter()
+                        .any(|patch| patch.id == id || patch.id == "lang_extra-0")
+                );
+                assert!(chain.iter().any(|patch| patch.id == "lang_extra-1"));
+                assert!(
+                    crate::lock(&p.0)
+                        .iter()
+                        .any(|line| line.contains(id) && line.contains(reason))
+                );
+            } else {
+                let error = format!("{:#}", result.err().unwrap());
+                assert!(error.contains(id) && error.contains(reason), "{error}");
+            }
+            assert!(
+                crate::lock(&p.0)
+                    .iter()
+                    .all(|line| !line.contains("not fetched yet"))
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn browser_fetch_requires_answers_and_allows_final_replay_at_request_limit() {
+        let c = Client::replay();
+        let unanswered = ready(c.fetch_rounds(|| c.get("missing"), async |_| {})).unwrap_err();
+        assert!(unanswered.to_string().contains("did not answer"));
+
+        let mut batches = 0;
+        let result = ready(c.fetch_rounds(
+            || {
+                for n in 0..MAX_BROWSER_REQUESTS - 1 {
+                    let _ = c.get(&n.to_string());
+                }
+                c.get("last")
+            },
+            async |urls| {
+                batches += 1;
+                for url in urls {
+                    let response = if url == "last" {
+                        Err("HTTP 404".into())
+                    } else {
+                        Ok(Vec::new())
+                    };
+                    c.answer(url, response);
+                }
+            },
+        ));
+        assert_eq!(batches, 1);
+        assert_eq!(result.unwrap_err().to_string(), "GET last: HTTP 404");
+        let exceeded = ready(c.fetch_rounds(
+            || c.get("one-more"),
+            async |_| {
+                panic!("request limit must stop further fetches");
+            },
+        ))
+        .unwrap_err();
+        assert!(exceeded.to_string().contains("exceeds"));
+    }
 
     #[test]
     fn download_caps() {

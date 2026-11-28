@@ -299,33 +299,29 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn replay_fetch_rounds<T>(
         fixture: &impl Fn(&str) -> Vec<u8>,
-        job: impl Fn(&(dyn Fn(&str) -> Result<Vec<u8>> + Sync)) -> Result<T>,
+        job: impl Fn(&Client) -> Result<T>,
     ) -> (Result<T>, usize) {
-        let mut responses = BTreeMap::<String, Vec<u8>>::new();
-        for round in 1..=thpatch::BROWSER_FETCH_ROUNDS {
-            let pending = std::sync::Mutex::new(BTreeSet::new());
-            let result = job(&|url| {
-                if let Some(bytes) = responses.get(url) {
-                    return Ok(bytes.clone());
+        let c = Client::replay();
+        let mut rounds = 0;
+        let result = thpatch::ready(c.fetch_rounds(
+            || {
+                rounds += 1;
+                job(&c)
+            },
+            async |pending| {
+                for url in pending {
+                    c.answer(url, Ok(fixture(url.strip_prefix(thpatch::SERVER).unwrap())));
                 }
-                crate::lock(&pending).insert(url.to_string());
-                anyhow::bail!("GET {url}: not fetched yet");
-            });
-            let pending = pending.into_inner().unwrap();
-            if pending.is_empty() {
-                return (result, round);
-            }
-            responses.extend(pending.into_iter().map(|url| {
-                let bytes = fixture(url.strip_prefix(thpatch::SERVER).unwrap());
-                (url, bytes)
-            }));
-        }
-        panic!("fixture exceeded the browser's fetch rounds");
+            },
+        ));
+        (result, rounds)
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn browser_catalog_and_install_manifest_rounds_fit_at_language_bound() {
         let max = thpatch::MAX_LANGUAGE_LAYERS;
         for (layers, advertise_all) in [(max, false), (max + 1, false), (max + 1, true)] {
@@ -364,18 +360,9 @@ mod tests {
                 }
                 serde_json::to_vec(&serde_json::json!({"dependencies": deps})).unwrap()
             };
-            let (catalog, catalog_rounds) =
-                replay_fetch_rounds(&fixture, |get| server_languages_with(get));
-            let (chain, chain_rounds) = replay_fetch_rounds(&fixture, |get| {
-                thpatch::chain_with(
-                    |repo, id| {
-                        thpatch::patch_at(get, format!("{}{id}/", thpatch::SERVER), repo, id)
-                    },
-                    "lang_step-0",
-                    false,
-                    &crate::Stdout,
-                )
-            });
+            let (catalog, catalog_rounds) = replay_fetch_rounds(&fixture, server_languages);
+            let (chain, chain_rounds) =
+                replay_fetch_rounds(&fixture, |c| c.chain("lang_step-0", false, &crate::Stdout));
             if layers == max {
                 let rows = catalog.unwrap();
                 assert_eq!(rows[0].base.len(), max - 1);

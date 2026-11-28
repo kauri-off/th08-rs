@@ -6,7 +6,7 @@ use js_sys::{Array, Promise, Uint8Array};
 use th08_thcrap::Progress;
 use th08_thcrap::manage;
 use th08_thcrap::thcrap::Vanilla;
-use th08_thcrap::thpatch::{BROWSER_FETCH_ROUNDS, Client};
+use th08_thcrap::thpatch::Client;
 use th08_thcrap::vfs;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
@@ -64,7 +64,7 @@ async fn fetch(url: String) -> Result<Vec<u8>, String> {
 }
 
 // Fetches `urls`, `PARALLEL` at a time, into the client's responses; `done` counts finished requests.
-async fn fetch_all(c: &Client, urls: Vec<String>, mut done: impl FnMut()) {
+async fn fetch_all(c: &Client, urls: &[String], mut done: impl FnMut()) {
     for chunk in urls.chunks(PARALLEL) {
         let promises: Array = chunk
             .iter()
@@ -106,24 +106,19 @@ async fn fetch_all(c: &Client, urls: Vec<String>, mut done: impl FnMut()) {
 async fn rounds<T>(
     c: &Client,
     r: &Report,
-    mut job: impl FnMut() -> anyhow::Result<T>,
+    job: impl FnMut() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let (mut done, mut total) = (0, 0);
-    for _ in 0..BROWSER_FETCH_ROUNDS {
-        let out = job();
-        let pending = c.take_pending();
-        if pending.is_empty() {
-            return out;
-        }
-        total += pending.len();
+    let mut done = 0;
+    c.fetch_rounds(job, async |pending| {
+        let total = done + pending.len();
         r.files(done, total);
         fetch_all(c, pending, || {
             done += 1;
             r.files(done, total);
         })
         .await;
-    }
-    anyhow::bail!("the server's files did not settle after {BROWSER_FETCH_ROUNDS} rounds")
+    })
+    .await
 }
 
 // Lets the page draw (the build that follows holds the event loop for a while).
