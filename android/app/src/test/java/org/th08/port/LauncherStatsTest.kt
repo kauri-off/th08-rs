@@ -10,6 +10,7 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import kotlinx.coroutines.CompletableDeferred
 import org.json.JSONObject
@@ -51,6 +52,7 @@ class LauncherStatsTest {
                 2 -> superseded.await()
                 3 -> afterCommit.await()
                 4 -> Result.failure(IllegalStateException("fixture refresh failure"))
+                5 -> Result.success(stats(900))
                 else -> error("unexpected request $fullReads")
             }
         }
@@ -101,6 +103,10 @@ class LauncherStatsTest {
         navigate(R.string.stats_title)
         compose.onNodeWithText("0:00:09").assertIsDisplayed()
         compose.runOnIdle { assertEquals(4, fullReads) }
+        navigate(R.string.nav_home)
+        navigate(R.string.stats_title)
+        compose.onNodeWithText("0:00:15").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(5, fullReads) }
     }
 
     @Test
@@ -175,9 +181,51 @@ class LauncherStatsTest {
             work.removeFirst()()
             publications.removeFirst()()
             assertEquals(SaveOutcome.Failed(false, "invalid ZIP"), transfers.state.outcome)
-            assertEquals(1, transfers.commit)
+            assertEquals(2, transfers.commit)
+            assertEquals(1, transfers.settingsCommit)
+            assertTrue(transfers.beginRestore(true))
+            transfers.restore {
+                parseSaveReply("""{"error":"Restore stopped after replacing 1 save file","backup":"/recovery.zip"}""", false)
+            }
+            work.removeFirst()()
+            assertEquals(2, transfers.commit)
+            publications.removeFirst()()
+            assertEquals(3, transfers.commit)
+            assertEquals(3, transfers.settingsCommit)
+            assertEquals("/recovery.zip", transfers.state.recoveryBackup)
         }
         watch.assertIsEnabled()
+    }
+
+    @Test
+    fun effectiveGameTextInvalidatesStatsAndScoreErrorsRetryOnRevisit() {
+        val entry = Schema.load(RuntimeEnvironment.getApplication()).entries.first { it.key == "game_text" }
+        val gameText = Setting(entry, "follow")
+        var reads = 0
+        val loader: suspend (StatsRequest) -> Result<JSONObject> = { request ->
+            Result.success(if (request.game == null) summary() else when (++reads) {
+                1 -> stats(120)
+                2 -> stats(0, runs = 0).put("sd_error", "transient")
+                3 -> stats(180)
+                else -> error("unexpected Stats read")
+            })
+        }
+        compose.setContent {
+            CompositionLocalProvider(LocalStrings provides resources, LocalLang provides "en", LocalStatsLoader provides loader) {
+                Th08Theme { LauncherScreen(emptyList(), listOf(gameText), GameData.Bundled, Actions) }
+            }
+        }
+        navigate(R.string.stats_title)
+        compose.onNodeWithText("0:00:02").assertIsDisplayed()
+        compose.runOnIdle { gameText.value = "en" }
+        compose.runOnIdle { assertEquals(1, reads) }
+        compose.runOnIdle { gameText.value = "ja" }
+        compose.onNodeWithText("0:00:02").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(2, reads) }
+        navigate(R.string.nav_home)
+        navigate(R.string.stats_title)
+        compose.onNodeWithText("0:00:03").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(3, reads) }
     }
 
     @Test
@@ -207,6 +255,64 @@ class LauncherStatsTest {
         navigate(R.string.nav_settings)
         label(R.string.section_controls).assertIsSelected()
         label(R.string.section_sound).performClick().assertIsSelected()
+    }
+
+    @Test
+    fun disablesPersistedSettingAndResetDuringRestore() {
+        val entry = Schema.load(RuntimeEnvironment.getApplication()).entries.first { it.key == "volume_master" }
+        val saveState = mutableStateOf(SaveState())
+        val loader: suspend (StatsRequest) -> Result<JSONObject> = { Result.success(summary()) }
+        compose.setContent {
+            CompositionLocalProvider(LocalStrings provides resources, LocalSaves provides saveState.value, LocalStatsLoader provides loader) {
+                Th08Theme { LauncherScreen(emptyList(), listOf(Setting(entry, "31")), GameData.Bundled, Actions) }
+            }
+        }
+        navigate(R.string.nav_settings)
+        label(R.string.section_sound).performClick()
+        val slider = compose.onNodeWithTag("volume_master", useUnmergedTree = true)
+        slider.assertIsEnabled()
+        compose.onNodeWithContentDescription(resources.getString(R.string.more)).performClick()
+        label(R.string.reset_all).assertIsEnabled()
+        compose.runOnIdle { saveState.value = SaveState(restoring = true) }
+        label(R.string.reset_all).assertIsNotEnabled()
+        slider.assertIsNotEnabled()
+    }
+
+    @Test
+    fun translationListRetryClearsThePreviousServerError() {
+        val error = "temporary server failure"
+        fun reply(server: String) = PackState.parse("""{
+          "busy": null, "done": 0, "total": 0, "building": false, "line": "",
+          "server": $server, "installed": [],
+          "outcome": {"kind": "failed", "lang": "thpatch.net", "error": "$error"}
+        }""")
+        val state = mutableStateOf(PackState())
+        val actions = object : LauncherActions by Actions {
+            var attempts = 0
+            override fun packList() {
+                if (++attempts == 1) state.value = reply("null")
+            }
+        }
+        val loader: suspend (StatsRequest) -> Result<JSONObject> = { Result.success(summary()) }
+        compose.setContent {
+            CompositionLocalProvider(LocalStrings provides resources, LocalPacks provides state.value, LocalStatsLoader provides loader) {
+                Th08Theme { LauncherScreen(emptyList(), emptyList(), GameData.Bundled, actions) }
+            }
+        }
+        navigate(R.string.nav_settings)
+        label(R.string.section_language).performClick()
+        label(R.string.tr_server).performClick()
+        compose.onNodeWithText(error).assertIsDisplayed()
+        label(R.string.retry).performClick()
+        compose.runOnIdle { assertEquals(2, actions.attempts) }
+        label(R.string.cancel).performClick()
+        compose.onNodeWithText(error, substring = true).assertIsDisplayed()
+        compose.runOnIdle {
+            state.value = reply("""[{"code":"en","title":"English","estimate":25,"base":[],"revision":"1"}]""")
+            assertEquals(null, state.value.outcome)
+            assertEquals("en", state.value.server?.single()?.code)
+        }
+        compose.onNodeWithText(error, substring = true).assertDoesNotExist()
     }
 
     private fun summary() = JSONObject("""{"runs":1,"frames":120,"best":100,"last":null}""")

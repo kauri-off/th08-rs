@@ -77,7 +77,9 @@
   <string name="saves_working">処理中…</string>
   <string name="saves_game_running">ゲームがまだ動いています。先に終了してください</string>
   <string name="saves_export_failed">書き出しに失敗しました: %s</string>
-  <string name="saves_import_failed">読み込みに失敗しました。何も変更していません: %s</string>
+  <string name="saves_import_failed">復元に失敗しました: %s</string>
+  <string name="saves_export_recovery">復旧用バックアップを書き出す</string>
+  <string name="saves_recovery_exported">復旧用バックアップを書き出しました</string>
   <string name="last_failed">前回の実行はエラーで終了しました</string>
   <string name="last_failed_share">レポートを共有</string>
   <string name="last_failed_dismiss">閉じる</string>
@@ -87,7 +89,7 @@
   <string name="update_download">ダウンロード</string>
   <string name="update_install">アップデート</string>
   <string name="update_cancel">キャンセル</string>
-  <string name="update_retry">再試行</string>
+  <string name="retry">再試行</string>
   <string name="update_dismiss">閉じる</string>
   <string name="update_downloading">バージョン %1$s をダウンロード中… %2$s</string>
   <string name="update_verifying">ダウンロードを確認中…</string>
@@ -123,6 +125,7 @@
   <string name="replays_import_failed">%1$s は読み込めませんでした: %2$s</string>
   <string name="replays_exported">リプレイを書き出しました</string>
   <string name="replays_export_failed">書き出しに失敗しました: %s</string>
+  <string name="replays_export_conflict">リプレイまたはセーブデータの処理中に書き出しに失敗しました。作成先のファイルが空の可能性があります。もう一度お試しください。</string>
   <string name="replays_deleted">%s を削除しました</string>
   <string name="stats_title">統計</string>
   <string name="stats_open">プレイ統計と score.dat</string>

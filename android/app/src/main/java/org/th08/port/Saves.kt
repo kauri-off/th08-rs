@@ -22,9 +22,10 @@ object Saves {
 }
 
 sealed interface SaveOutcome {
+    data object RecoveryExported : SaveOutcome
     data class Exported(val files: Int) : SaveOutcome
     data class Imported(val files: Int, val backup: String?) : SaveOutcome
-    data class Failed(val export: Boolean, val error: String) : SaveOutcome
+    data class Failed(val export: Boolean, val error: String, val backup: String? = null) : SaveOutcome
 }
 
 // `gameRunning`: the :game process is alive, so its files may still change; export and import wait.
@@ -33,6 +34,8 @@ data class SaveState(
     val busy: Boolean = false,
     val outcome: SaveOutcome? = null,
     val restoring: Boolean = false,
+    val replayTransfer: Boolean = false,
+    val recoveryBackup: String? = null,
 )
 
 internal class SaveTransfers(private val execute: (() -> Unit) -> Unit, private val publish: (() -> Unit) -> Unit) {
@@ -73,16 +76,25 @@ internal class SaveTransfers(private val execute: (() -> Unit) -> Unit, private 
         state = state.copy(outcome = SaveOutcome.Failed(false, error))
     }
 
+    fun failExport(error: String) {
+        state = state.copy(outcome = SaveOutcome.Failed(true, error))
+    }
+
     private fun run(export: Boolean, settings: Boolean, job: () -> SaveOutcome) {
         state = state.copy(busy = true, outcome = null)
         execute {
             val outcome = runCatching(job).getOrElse { SaveOutcome.Failed(export, it.message ?: it.toString()) }
             publish {
-                if (outcome is SaveOutcome.Imported) {
+                if (!export) {
                     if (settings) settingsCommit = commit + 1
                     commit++
                 }
-                state = SaveState(outcome = outcome)
+                val recovery = when (outcome) {
+                    is SaveOutcome.Imported -> null
+                    is SaveOutcome.Failed -> outcome.backup ?: state.recoveryBackup
+                    else -> state.recoveryBackup
+                }
+                state = SaveState(outcome = outcome, recoveryBackup = recovery)
             }
         }
     }
@@ -95,7 +107,7 @@ internal val saveTransfers = SaveTransfers(
 
 fun parseSaveReply(s: String, export: Boolean): SaveOutcome {
     val o = JSONObject(s)
-    if (o.has("error")) return SaveOutcome.Failed(export, o.getString("error"))
+    if (o.has("error")) return SaveOutcome.Failed(export, o.getString("error"), o.optString("backup").takeUnless { o.isNull("backup") })
     return if (export) {
         SaveOutcome.Exported(o.getInt("files"))
     } else {

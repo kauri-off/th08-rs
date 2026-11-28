@@ -44,6 +44,7 @@ import java.io.File
 private const val ONCE_KEYS = "once_keys"
 private const val ONCE_VALUES = "once_values"
 private const val RESTORE_SETTINGS = "restore_settings"
+private const val SAVE_EXPORT_PATH = "save_export_path"
 private const val REPLAY_EXPORT_PATH = "replay_export_path"
 private const val REPLAY_SORT = "replay_sort"
 
@@ -63,7 +64,8 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
     private lateinit var replayLibrary: ReplayLibrary
     private var exportReplayDoc: (String) -> Unit = {}
     private var importReplayDocs: () -> Unit = {}
-    private var replayExportPath: String? = null
+    private var replayExportPath by mutableStateOf<String?>(null)
+    private var saveExportPath: String? = null
     private val lastErrorFile get() = File(filesDir, "last_error.txt")
     private var lastError by mutableStateOf<String?>(null)
     private var update by mutableStateOf<UpdateInfo?>(null)
@@ -90,6 +92,7 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
         savedInstanceState?.getStringArray(ONCE_KEYS)?.zip(savedInstanceState.getStringArray(ONCE_VALUES).orEmpty())
             ?.forEach { (k, v) -> rows.firstOrNull { it.e.key == k }?.value = v }
         replayExportPath = savedInstanceState?.getString(REPLAY_EXPORT_PATH)
+        saveExportPath = savedInstanceState?.getString(SAVE_EXPORT_PATH)
         if (savedInstanceState?.containsKey(RESTORE_SETTINGS) == true) {
             ownsRestorePicker = true
             saveTransfers.beginRestore(savedInstanceState.getBoolean(RESTORE_SETTINGS))
@@ -127,7 +130,9 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
                     onPauseOrDispose { }
                 }
                 val exp = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-                    uri?.let(::exportTo)
+                    val path = saveExportPath
+                    saveExportPath = null
+                    if (uri != null) exportTo(uri, path?.let(::File))
                 }
                 val imp = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                     finishRestorePicker(uri)
@@ -136,7 +141,7 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
                 val rpyExp = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
                     val path = replayExportPath
                     replayExportPath = null
-                    if (uri != null && path != null) exportReplayTo(path, uri)
+                    if (uri != null) exportReplayTo(path, uri)
                 }
                 val rpyImp = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
                     if (uris.isNotEmpty()) importReplays(uris)
@@ -178,7 +183,7 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
                 val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                     val r = picking ?: return@rememberLauncherForActivityResult
                     picking = null
-                    uri?.let { copyPicked(it) }?.let { change(r, it.path) }
+                    if (!r.e.persist || settingsWritable()) uri?.let { copyPicked(it) }?.let { change(r, it.path) }
                 }
                 pickFile = { r -> picking = r; pick.launch(arrayOf("*/*")) }
                 val allow = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -193,8 +198,9 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
                 val res = remember(lang, LocalConfiguration.current) { localized(this, lang) }
                 CompositionLocalProvider(LocalLang provides lang, LocalStrings provides res, LocalPacks provides packs,
                     LocalSaves provides saveState.copy(gameRunning = savesGameRunning,
-                        restoring = saveState.restoring || saveCommit != seenSaveCommit),
-                    LocalReplays provides replayLibrary.state, LocalImport provides importer.state, LocalLastError provides lastError,
+                        restoring = saveState.restoring || saveCommit != seenSaveCommit,
+                        replayTransfer = replayLibrary.mutating || replayExportPath != null),
+                    LocalReplays provides replayLibrary.state.copy(exportPending = replayExportPath != null), LocalImport provides importer.state, LocalLastError provides lastError,
                     LocalUpdate provides UpdateUi(update, AppUpdate.step, inAppUpdate),
                     LocalStatsInputs provides StatsInputs(statsFiles, seenSaveCommit, contentFiles, contentRevision, packs.installed, packRevision),
                     LocalGroupTitle provides { id, l -> schema.groups.firstOrNull { it.id == id }?.title(l) ?: id }) {
@@ -211,6 +217,7 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
         outState.putStringArray(ONCE_VALUES, once.map { it.value }.toTypedArray())
         if (ownsRestorePicker) saveTransfers.pendingSettings?.let { outState.putBoolean(RESTORE_SETTINGS, it) }
         outState.putString(REPLAY_EXPORT_PATH, replayExportPath)
+        outState.putString(SAVE_EXPORT_PATH, saveExportPath)
         outState.putBoolean(REPLAY_SORT, replayLibrary.state.byScore)
     }
 
@@ -255,15 +262,25 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
     }.toString()
 
     override fun saveExport() {
-        if (saveTransfers.state.busy || saveTransfers.state.restoring) return
+        if (saveTransfers.state.busy || saveTransfers.state.restoring || saveExportPath != null) return
         if (gameRunning()) return run { savesGameRunning = true }
         val name = runCatching { JSONObject(Saves.call(saveRequest("name", cacheDir))).getString("name") }
             .getOrDefault("th08-saves.zip")
         exportDoc(name)
     }
 
+    override fun saveExportRecovery() {
+        if (saveTransfers.state.busy || saveTransfers.state.restoring || saveExportPath != null) return
+        val path = saveTransfers.state.recoveryBackup ?: return
+        saveExportPath = path
+        runCatching { exportDoc(File(path).name) }.onFailure {
+            saveExportPath = null
+            saveTransfers.failExport(it.message ?: it.toString())
+        }
+    }
+
     override fun saveImport(portCfg: Boolean) {
-        if (replayLibrary.mutating) return
+        if (replayLibrary.mutating || replayExportPath != null || saveExportPath != null) return
         if (gameRunning()) return run { savesGameRunning = true }
         if (!saveTransfers.beginRestore(portCfg)) return
         ownsRestorePicker = true
@@ -283,7 +300,7 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
             saveTransfers.cancelRestore()
         } else {
             savesGameRunning = gameRunning()
-            if (savesGameRunning || replayLibrary.mutating) saveTransfers.cancelRestore()
+            if (savesGameRunning || replayLibrary.mutating || replayExportPath != null) saveTransfers.cancelRestore()
             else saveTransfers.restore { cfg -> importFrom(uri, cfg) }
         }
         syncSaves()
@@ -302,12 +319,16 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
         replayLibrary.pause(saveTransfers.state.restoring)
     }
 
-    private fun exportTo(uri: Uri) = saveTransfers.export {
+    private fun exportTo(uri: Uri, backup: File?) = saveTransfers.export {
+        if (backup != null) {
+            copyToDocument(backup, uri)
+            return@export SaveOutcome.RecoveryExported
+        }
         val tmp = File(cacheDir, "saves-export.zip")
         try {
             val out = parseSaveReply(Saves.call(saveRequest("export", tmp)), export = true)
             if (out is SaveOutcome.Exported) {
-                contentResolver.openOutputStream(uri, "wt")!!.use { o -> tmp.inputStream().use { it.copyTo(o) } }
+                copyToDocument(tmp, uri)
             }
             out
         } finally {
@@ -346,6 +367,11 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
     }
 
     override fun change(r: Setting, v: String) {
+        if (r.e.persist && !settingsWritable()) return
+        applyChange(r, v)
+    }
+
+    private fun applyChange(r: Setting, v: String) {
         r.value = v
         if (!r.e.persist || !r.ok()) return
         runCatching {
@@ -353,8 +379,15 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
         }.onFailure { Log.e("th08", "port.cfg not saved: $it") }
     }
 
+    private fun settingsWritable(): Boolean {
+        if (saveTransfers.state.restoring) return false
+        syncSaves()
+        return true
+    }
+
     override fun reset() {
-        rows.forEach { change(it, it.e.default) }
+        if (!settingsWritable()) return
+        rows.forEach { applyChange(it, it.e.default) }
     }
 
     override fun recheck() {
@@ -365,7 +398,9 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
         }.orEmpty()
     }
 
-    override fun pick(r: Setting) = pickFile(r)
+    override fun pick(r: Setting) {
+        if (!r.e.persist || settingsWritable()) pickFile(r)
+    }
 
     override fun importGame() = openGamePicker()
 
@@ -552,22 +587,26 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
         extra(this)
     }.toString()
 
-    private fun replayJob(job: () -> Pair<String?, Boolean>) {
-        if (!saveTransfers.state.restoring) replayLibrary.mutate(job)
-    }
-
     private fun replayStrings() = localized(this, currentLang())
 
     override fun replaySort(byScore: Boolean) = replayLibrary.sort(byScore)
 
+    private fun canStartReplayTransfer() =
+        !saveTransfers.state.restoring && !replayLibrary.mutating && replayExportPath == null
+
+    private fun canUseReplay(r: ReplayItem) =
+        canStartReplayTransfer() && seenSaveCommit == saveTransfers.commit && replayLibrary.isCurrent(r)
+
     override fun replayImport() {
-        if (!saveTransfers.state.restoring && !replayLibrary.mutating) importReplayDocs()
+        if (canStartReplayTransfer() && !replayLibrary.state.busy) importReplayDocs()
     }
 
-    override fun replayWatch(r: ReplayItem) = start(listOf("replay" to r.path))
+    override fun replayWatch(r: ReplayItem) {
+        if (r.error == null && canUseReplay(r)) start(listOf("replay" to r.path))
+    }
 
     override fun replayExport(r: ReplayItem) {
-        if (saveTransfers.state.restoring || replayExportPath != null) return
+        if (r.error != null || !canUseReplay(r)) return
         replayExportPath = r.path
         runCatching { exportReplayDoc(r.file) }.onFailure {
             replayExportPath = null
@@ -575,17 +614,29 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
         }
     }
 
-    private fun exportReplayTo(path: String, uri: Uri) = replayJob {
+    private fun copyToDocument(source: File, uri: Uri) {
+        source.inputStream().use { input ->
+            checkNotNull(contentResolver.openOutputStream(uri, "wt")).use { input.copyTo(it) }
+        }
+    }
+
+    private fun exportReplayTo(path: String?, uri: Uri) {
         val res = replayStrings()
-        runCatching {
-            contentResolver.openOutputStream(uri, "wt")!!.use { o -> File(path).inputStream().use { it.copyTo(o) } }
-        }.fold({ res.getString(R.string.replays_exported) to false },
-            { res.getString(R.string.replays_export_failed, it.message ?: it.toString()) to true })
+        if (path == null || !canStartReplayTransfer() || seenSaveCommit != saveTransfers.commit) {
+            replayLibrary.failure(res.getString(R.string.replays_export_conflict))
+            return
+        }
+        replayLibrary.mutate {
+            runCatching { copyToDocument(File(path), uri) }.fold(
+                { res.getString(R.string.replays_exported) to false },
+                { res.getString(R.string.replays_export_failed, it.message ?: it.toString()) to true },
+            )
+        }
     }
 
     // Through a copy in cache/share, which the FileProvider serves read-only to the picked app.
     override fun replayShare(r: ReplayItem) {
-        if (saveTransfers.state.restoring) return
+        if (r.error != null || !canUseReplay(r)) return
         runCatching {
             val dir = File(cacheDir, "share").also { it.mkdirs() }
             dir.listFiles()?.forEach { it.delete() }
@@ -603,14 +654,21 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
         }
     }
 
-    override fun replayDelete(r: ReplayItem) = replayJob {
-        val res = replayStrings()
-        val o = JSONObject(Replays.call(replayRequest("delete") { it.put("file", r.file) }))
-        if (o.has("error")) o.getString("error") to true else res.getString(R.string.replays_deleted, r.file) to false
+    override fun replayDelete(r: ReplayItem) {
+        if (!canUseReplay(r)) return
+        replayLibrary.mutate {
+            val res = replayStrings()
+            val o = JSONObject(Replays.call(replayRequest("delete") { it.put("file", r.file) }))
+            if (o.has("error")) o.getString("error") to true else res.getString(R.string.replays_deleted, r.file) to false
+        }
+    }
+
+    private fun importReplays(uris: List<Uri>) {
+        if (canStartReplayTransfer()) replayLibrary.mutate { readReplayDocs(uris) }
     }
 
     // Each document goes through a cache copy (at most `Replays.MAX_RPY` bytes), then is validated and copied in.
-    private fun importReplays(uris: List<Uri>) = replayJob {
+    private fun readReplayDocs(uris: List<Uri>): Pair<String, Boolean> {
         val res = replayStrings()
         var ok = 0
         val errs = mutableListOf<String>()
@@ -643,7 +701,7 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
             if (err == null) ok++ else errs.add(res.getString(R.string.replays_import_failed, name, err))
         }
         val done = res.getQuantityString(R.plurals.replays_imported, ok, ok)
-        (listOf(done) + errs).joinToString("\n") to errs.isNotEmpty()
+        return (listOf(done) + errs).joinToString("\n") to errs.isNotEmpty()
     }
 }
 

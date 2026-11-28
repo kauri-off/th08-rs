@@ -182,6 +182,7 @@ interface LauncherActions {
     fun packInstall(code: String) {}
     fun packRemove(code: String) {}
     fun saveExport() {}
+    fun saveExportRecovery() {}
     fun saveImport(portCfg: Boolean) {}
     fun replaySort(byScore: Boolean) {}
     fun replayImport() {}
@@ -328,13 +329,11 @@ private fun Screen(groups: List<Group>, rows: List<Setting>, data: GameData, act
     }
     val inputs = LocalStatsInputs.current
     val summary = rememberStats(StatsRequest(ctx.filesDir), inputs.files.log to inputs.saveCommit, data.ok() && !restoring)
-    val fullRequest = StatsRequest(ctx.filesDir, data, LocalLang.current)
-    val fullKey = Triple(fullRequest, inputs, rows.firstOrNull { it.e.key == "stats" }?.value)
-    var requestedStats by remember { mutableStateOf(fullKey.takeIf { dest == Dest.Stats && !restoring }) }
-    LaunchedEffect(dest, fullKey, restoring) {
-        if (dest == Dest.Stats && !restoring) requestedStats = fullKey
-    }
-    val stats = rememberStats(fullRequest, fullKey, !restoring && requestedStats == fullKey)
+    val lang = LocalLang.current
+    val gameText = rows.firstOrNull { it.e.key == "game_text" }?.value?.takeUnless { it == "follow" } ?: lang
+    val fullRequest = StatsRequest(ctx.filesDir, data, lang)
+    val fullKey = Triple(inputs, gameText, rows.firstOrNull { it.e.key == "stats" }?.value)
+    val stats = rememberStats(fullRequest, fullKey, dest == Dest.Stats && !restoring)
     val statsState = rememberSaveableStateHolder()
     val homeScroll = rememberScrollState()
     val homeHeroScroll = rememberScrollState()
@@ -423,7 +422,8 @@ private fun Screen(groups: List<Group>, rows: List<Setting>, data: GameData, act
     }
     info?.let { (t, s) -> InfoDialog(t, s) { info = null } }
     rows.firstOrNull { it.e.key == editorKey }?.let { r ->
-        key(r.e.key) { SettingEditor(r, act) { editorKey = null } }
+        if (!r.e.persist || !restoring) key(r.e.key) { SettingEditor(r, act) { editorKey = null } }
+        else LaunchedEffect(r.e.key) { editorKey = null }
     }
 }
 
@@ -431,10 +431,11 @@ private fun Screen(groups: List<Group>, rows: List<Setting>, data: GameData, act
 private fun ResetMenu(act: LauncherActions) {
     var menu by remember { mutableStateOf(false) }
     var confirm by rememberSaveable { mutableStateOf(false) }
+    val enabled = !LocalSaves.current.restoring
     Box {
         IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, str(R.string.more)) }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text(str(R.string.reset_all)) }, onClick = { menu = false; confirm = true })
+            DropdownMenuItem(text = { Text(str(R.string.reset_all)) }, enabled = enabled, onClick = { menu = false; confirm = true })
         }
     }
     if (confirm) {
@@ -442,7 +443,7 @@ private fun ResetMenu(act: LauncherActions) {
             onDismissRequest = { confirm = false },
             title = { Text(str(R.string.reset_all)) },
             text = { Text(str(R.string.reset_confirm)) },
-            confirmButton = { TextButton(onClick = { confirm = false; act.reset() }) { Text(str(R.string.ok), maxLines = 1) } },
+            confirmButton = { TextButton(enabled = enabled, onClick = { confirm = false; act.reset() }) { Text(str(R.string.ok), maxLines = 1) } },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text(str(R.string.cancel), maxLines = 1) } },
         )
     }
@@ -848,7 +849,7 @@ private fun UpdateRow(u: UpdateUi, act: LauncherActions) {
                         TextButton(onClick = { act.openUrl(info.download) }) { Text(str(R.string.update_download), maxLines = 1) }
                     }
                     if (inApp) {
-                        val label = if (step is UpdateStep.Failed) R.string.update_retry else R.string.update_install
+                        val label = if (step is UpdateStep.Failed) R.string.retry else R.string.update_install
                         TextButton(onClick = act::updateStart) { Text(str(label), maxLines = 1) }
                     }
                 } else {
@@ -928,6 +929,7 @@ private fun usefulSummary(label: String, summary: String): String? {
 @Composable
 private fun SettingRow(r: Setting, act: LauncherActions, showInfo: (String, String) -> Unit, edit: (Setting) -> Unit) {
     val e = r.e
+    val enabled = !e.persist || !LocalSaves.current.restoring
     val t = e.t()
     val details = str(R.string.details, t.summary, t.help)
     val info = { showInfo(t.label, details) }.takeIf { t.help.length > t.summary.length + 24 }
@@ -937,8 +939,8 @@ private fun SettingRow(r: Setting, act: LauncherActions, showInfo: (String, Stri
     when {
         k == Kind.Bool -> ShellRow(
             t.label, summary, info = info,
-            modifier = Modifier.toggleable(r.value == "on", role = Role.Switch) { act.change(r, if (it) "on" else "off") },
-        ) { Switch(checked = r.value == "on", onCheckedChange = null) }
+            modifier = Modifier.toggleable(r.value == "on", enabled = enabled, role = Role.Switch) { act.change(r, if (it) "on" else "off") },
+        ) { Switch(checked = r.value == "on", onCheckedChange = null, enabled = enabled) }
         choices != null -> {
             BoxWithConstraints {
                 // Segments only while every label fits on one line; otherwise a list dialog, so no label is cut.
@@ -955,6 +957,7 @@ private fun SettingRow(r: Setting, act: LauncherActions, showInfo: (String, Stri
                             choices.forEachIndexed { i, (v, label) ->
                                 SegmentedButton(
                                     selected = r.value == v,
+                                    enabled = enabled,
                                     onClick = { act.change(r, v) },
                                     modifier = Modifier.testTag("setting_${e.key}_$v").semantics { testTagsAsResourceId = true },
                                     shape = SegmentedButtonDefaults.itemShape(i, choices.size),
@@ -965,22 +968,23 @@ private fun SettingRow(r: Setting, act: LauncherActions, showInfo: (String, Stri
                         }
                     })
                 } else {
-                    ShellRow(t.label, summary, info = info, modifier = Modifier.clickable { edit(r) },
+                    ShellRow(t.label, summary, info = info, modifier = Modifier.clickable(enabled = enabled) { edit(r) },
                         below = { ValueField(choices.firstOrNull { it.first == r.value }?.second ?: e.show(r.value), r.ok()) })
                 }
             }
         }
         k is Kind.IntRange && k.max - k.min <= 400 -> {
             val current = (r.value.toLongOrNull() ?: r.e.default.toLongOrNull() ?: k.min).coerceIn(k.min, k.max)
-            var v by remember(r.value) { mutableStateOf(current.toFloat()) }
+            var v by remember(r.value, enabled) { mutableStateOf(current.toFloat()) }
             val n = Math.round(v).toLong()
-            ShellRow(t.label, summary, info = info, modifier = Modifier.clickable { edit(r) }, below = {
+            ShellRow(t.label, summary, info = info, modifier = Modifier.clickable(enabled = enabled) { edit(r) }, below = {
                 Slider(
                     modifier = Modifier.testTag(e.key).semantics {
                         contentDescription = t.label
                         testTagsAsResourceId = true
                     },
                     value = v,
+                    enabled = enabled,
                     onValueChange = { v = it },
                     onValueChangeFinished = { act.change(r, Math.round(v).toLong().toString()) },
                     valueRange = k.min.toFloat()..k.max.toFloat(),
@@ -993,7 +997,7 @@ private fun SettingRow(r: Setting, act: LauncherActions, showInfo: (String, Stri
             }
         }
         else -> {
-            ShellRow(t.label, summary, info = info, modifier = Modifier.clickable { edit(r) },
+            ShellRow(t.label, summary, info = info, modifier = Modifier.clickable(enabled = enabled) { edit(r) },
                 below = { ValueField(e.show(r.value), r.ok()) })
         }
     }
@@ -1119,6 +1123,7 @@ private fun TranslationsBlock(act: LauncherActions) {
 
 @Composable
 private fun saveOutcomeText(outcome: SaveOutcome?): String? = when (outcome) {
+    SaveOutcome.RecoveryExported -> str(R.string.saves_recovery_exported)
     is SaveOutcome.Exported -> plural(R.plurals.saves_exported, outcome.files)
     is SaveOutcome.Imported ->
         plural(if (outcome.backup != null) R.plurals.saves_imported_backup else R.plurals.saves_imported, outcome.files)
@@ -1136,7 +1141,7 @@ private fun SavesBlock(act: LauncherActions) {
         ShellRow(str(R.string.saves_export), str(R.string.saves_export_summary),
             modifier = Modifier.clickable(enabled = enabled) { act.saveExport() })
         ShellRow(str(R.string.saves_import), str(R.string.saves_import_summary),
-            modifier = Modifier.clickable(enabled = enabled) { act.saveImport(portCfg) })
+            modifier = Modifier.clickable(enabled = enabled && !st.replayTransfer) { act.saveImport(portCfg) })
         ShellRow(str(R.string.saves_port_cfg), str(R.string.saves_port_cfg_summary),
             modifier = Modifier.toggleable(portCfg, enabled = enabled, role = Role.Switch) { portCfg = it },
         ) { Switch(checked = portCfg, onCheckedChange = null, enabled = enabled) }
@@ -1144,6 +1149,10 @@ private fun SavesBlock(act: LauncherActions) {
             st.gameRunning -> str(R.string.saves_game_running)
             st.busy -> null
             else -> saveOutcomeText(st.outcome)
+        }
+        if (st.recoveryBackup != null) {
+            ShellRow(str(R.string.saves_export_recovery), null,
+                modifier = Modifier.clickable(enabled = enabled) { act.saveExportRecovery() })
         }
         if (st.busy) ShellRow(str(R.string.saves_working), null, below = { LinearProgressIndicator(Modifier.fillMaxWidth()) })
         if (msg != null) {
@@ -1202,7 +1211,12 @@ private fun ServerDialog(st: PackState, act: LauncherActions, close: () -> Unit)
                 }
             }
         },
-        confirmButton = { TextButton(onClick = close) { Text(str(R.string.cancel)) } },
+        confirmButton = {
+            if (st.server == null && st.busy == null && st.outcome is PackOutcome.Failed) {
+                TextButton(onClick = act::packList) { Text(str(R.string.retry)) }
+            }
+        },
+        dismissButton = { TextButton(onClick = close) { Text(str(R.string.cancel)) } },
     )
 }
 

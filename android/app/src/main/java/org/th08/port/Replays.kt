@@ -101,7 +101,11 @@ data class ReplayState(
     val message: String? = null,
     val failed: Boolean = false,
     val listError: String? = null,
-)
+    val exportPending: Boolean = false,
+) {
+    val canUseCards get() = !busy && !exportPending && listError == null
+    val canImport get() = !busy && !exportPending
+}
 
 internal class ReplayLibrary : ViewModel() {
     var state by mutableStateOf(ReplayState())
@@ -112,6 +116,7 @@ internal class ReplayLibrary : ViewModel() {
     private var loading = false
     private var revision = 0
     private var pending = false
+    private var messageRevision = 0
     private var read: (Boolean) -> List<ReplayItem> = { emptyList() }
 
     fun source(source: (Boolean) -> List<ReplayItem>) {
@@ -137,21 +142,26 @@ internal class ReplayLibrary : ViewModel() {
         pump()
     }
 
+    fun isCurrent(item: ReplayItem) =
+        !paused && !pending && state.canUseCards && state.items.orEmpty().any { it === item }
+
     fun mutate(job: () -> Pair<String?, Boolean>) {
         if (mutating || paused) return
         mutating = true
+        val messageAtStart = messageRevision
         state = state.copy(busy = true, message = null, failed = false)
         viewModelScope.launch {
             val (message, failed) = withContext(Dispatchers.IO) {
                 runCatching(job).getOrElse { (it.message ?: it.toString()) to true }
             }
             mutating = false
-            state = state.copy(message = message, failed = failed)
+            if (messageRevision == messageAtStart) state = state.copy(message = message, failed = failed)
             refresh()
         }
     }
 
     fun failure(message: String) {
+        messageRevision++
         state = state.copy(message = message, failed = true)
     }
 
@@ -218,7 +228,7 @@ fun ReplaysActions(act: LauncherActions) {
     Box {
         IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, str(R.string.more)) }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text(str(R.string.replays_import)) }, enabled = !st.busy && !restoring, onClick = { menu = false; act.replayImport() })
+            DropdownMenuItem(text = { Text(str(R.string.replays_import)) }, enabled = st.canImport && !restoring, onClick = { menu = false; act.replayImport() })
         }
     }
 }
@@ -236,7 +246,7 @@ fun ReplaysScreen(rows: List<Setting>, act: LauncherActions) {
                 Text(str(R.string.replays_none), style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
                 Text(str(R.string.replays_import_summary), style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Button(onClick = act::replayImport, enabled = !LocalSaves.current.restoring) { Text(str(R.string.replays_import), maxLines = 1, softWrap = false) }
+                Button(onClick = act::replayImport, enabled = st.canImport && !LocalSaves.current.restoring) { Text(str(R.string.replays_import), maxLines = 1, softWrap = false) }
             }
         }
     } else {
@@ -283,7 +293,8 @@ fun ReplaysScreen(rows: List<Setting>, act: LauncherActions) {
             onDismissRequest = { confirm = null },
             text = { Text(str(R.string.replays_delete_confirm, r.file)) },
             confirmButton = {
-                TextButton(onClick = { confirm = null; act.replayDelete(r) }) {
+                TextButton(enabled = st.canUseCards && items.any { it === r } && !LocalSaves.current.restoring,
+                    onClick = { confirm = null; act.replayDelete(r) }) {
                     Text(str(R.string.replays_delete), color = MaterialTheme.colorScheme.error, maxLines = 1)
                 }
             },
@@ -294,17 +305,17 @@ fun ReplaysScreen(rows: List<Setting>, act: LauncherActions) {
 
 @Composable
 private fun ReplayMenu(r: ReplayItem, act: LauncherActions, details: () -> Unit, delete: () -> Unit) {
-    val restoring = LocalSaves.current.restoring
+    val enabled = LocalReplays.current.canUseCards && !LocalSaves.current.restoring
     var menu by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, str(R.string.more)) }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             DropdownMenuItem(text = { Text(str(R.string.last_failed_details)) }, onClick = { menu = false; details() })
             if (r.error == null) {
-                DropdownMenuItem(text = { Text(str(R.string.replays_export)) }, enabled = !restoring, onClick = { menu = false; act.replayExport(r) })
-                DropdownMenuItem(text = { Text(str(R.string.replays_share)) }, enabled = !restoring, onClick = { menu = false; act.replayShare(r) })
+                DropdownMenuItem(text = { Text(str(R.string.replays_export)) }, enabled = enabled, onClick = { menu = false; act.replayExport(r) })
+                DropdownMenuItem(text = { Text(str(R.string.replays_share)) }, enabled = enabled, onClick = { menu = false; act.replayShare(r) })
             }
-            DropdownMenuItem(text = { Text(str(R.string.replays_delete)) }, enabled = !restoring, onClick = { menu = false; delete() })
+            DropdownMenuItem(text = { Text(str(R.string.replays_delete)) }, enabled = enabled, onClick = { menu = false; delete() })
         }
     }
 }
@@ -318,7 +329,7 @@ private fun ReplayCard(r: ReplayItem, rows: List<Setting>, act: LauncherActions,
     val c = MaterialTheme.colorScheme
     val score = NumberFormat.getIntegerInstance(java.util.Locale.US).format(r.score)
     val watch: @Composable () -> Unit = {
-        Button(onClick = { act.replayWatch(r) }, enabled = !LocalSaves.current.restoring) {
+        Button(onClick = { act.replayWatch(r) }, enabled = LocalReplays.current.canUseCards && !LocalSaves.current.restoring) {
             Icon(Icons.Default.PlayArrow, null)
             Spacer(Modifier.width(4.dp))
             Text(str(R.string.replays_watch), maxLines = 1, softWrap = false)

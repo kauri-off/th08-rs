@@ -83,10 +83,12 @@ impl Clear {
 
 // Vanilla card names from the game's ECL (spell block, op 122), by card id; None where no file names the card.
 pub fn ecl_names(dir: &Path) -> Vec<Option<String>> {
-    content(dir).map_or_else(|| vec![None; CARDS], names_from_content)
+    content(dir)
+        .as_ref()
+        .map_or_else(|| vec![None; CARDS], names_from_content)
 }
 
-fn names_from_content(view: th08_core::content::LogicView) -> Vec<Option<String>> {
+fn names_from_content(view: &th08_core::content::LogicView) -> Vec<Option<String>> {
     let mut out = vec![None; CARDS];
     let names: Vec<String> = view
         .present()
@@ -150,7 +152,7 @@ pub(crate) fn ecl_names_from_asset(
     std::fs::File::from(fd)
         .read_exact_at(&mut raw, offset)
         .ok()?;
-    content_bytes(raw, pack).map(names_from_content)
+    content_bytes(raw, pack).as_ref().map(names_from_content)
 }
 
 // Every op-122 block of every sub, in file order.

@@ -79,7 +79,9 @@
   <string name="saves_working">Working…</string>
   <string name="saves_game_running">The game is still running: quit it first</string>
   <string name="saves_export_failed">Export failed: %s</string>
-  <string name="saves_import_failed">Import failed, nothing changed: %s</string>
+  <string name="saves_import_failed">Restore failed: %s</string>
+  <string name="saves_export_recovery">Export recovery backup</string>
+  <string name="saves_recovery_exported">Recovery backup exported</string>
   <string name="last_failed">The last run ended with an error</string>
   <string name="last_failed_share">Share report</string>
   <string name="last_failed_dismiss">Dismiss</string>
@@ -89,7 +91,7 @@
   <string name="update_download">Download</string>
   <string name="update_install">Update</string>
   <string name="update_cancel">Cancel</string>
-  <string name="update_retry">Try again</string>
+  <string name="retry">Try again</string>
   <string name="update_dismiss">Dismiss</string>
   <string name="update_downloading">Downloading version %1$s… %2$s</string>
   <string name="update_verifying">Checking the download…</string>
@@ -125,6 +127,7 @@
   <string name="replays_import_failed">%1$s not imported: %2$s</string>
   <string name="replays_exported">Replay exported</string>
   <string name="replays_export_failed">Export failed: %s</string>
+  <string name="replays_export_conflict">Export failed because another replay or save transfer was in progress. The destination may be empty. Try exporting again.</string>
   <string name="replays_deleted">%s deleted</string>
   <string name="stats_title">Stats</string>
   <string name="stats_open">Play statistics and score.dat</string>

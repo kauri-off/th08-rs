@@ -3,9 +3,13 @@ package org.th08.port
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.Looper
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
+import androidx.lifecycle.ViewModelProvider
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -62,6 +66,54 @@ class LauncherActivityTest {
     }
 
     @Test
+    fun blocksPersistedWritesAndResetUntilRestorePublishes() {
+        val cfg = File(dir, "port.cfg").apply { writeText("update_check = off\nvolume_master = 31\n") }
+        val temp = File(dir, "port.cfg.tmp")
+        val entry = Schema.load(RuntimeEnvironment.getApplication()).entries.first { it.key == "volume_master" }
+        val volume = Setting(entry, "31")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        ActivityScenario.launch(LauncherActivity::class.java).use { scenario ->
+            compose.waitForIdle()
+            try {
+                scenario.onActivity { act ->
+                    act.saveImport(true)
+                    assertTrue(saveTransfers.state.restoring)
+                    act.change(volume, "55")
+                    act.reset()
+                    assertEquals("31", volume.value)
+                    assertEquals("31", PortCfg.read(cfg)["volume_master"])
+                    saveTransfers.restore {
+                        temp.writeText("update_check = off\nvolume_master = 73\nlanguage = ja\n")
+                        entered.countDown()
+                        check(release.await(10, TimeUnit.SECONDS))
+                        check(temp.renameTo(cfg))
+                        SaveOutcome.Imported(1, null)
+                    }
+                }
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                scenario.onActivity { act ->
+                    act.change(volume, "56")
+                    act.reset()
+                    assertEquals("31", volume.value)
+                    assertEquals("31", PortCfg.read(cfg)["volume_master"])
+                    assertEquals("73", PortCfg.read(temp)["volume_master"])
+                }
+            } finally {
+                release.countDown()
+            }
+            awaitPublication { !saveTransfers.state.restoring }
+            scenario.onActivity { act ->
+                act.change(volume, "57")
+                assertEquals("57", PortCfg.read(cfg)["volume_master"])
+                assertEquals("ja", PortCfg.read(cfg)["language"])
+                act.reset()
+                assertNull(PortCfg.read(cfg)["volume_master"])
+            }
+        }
+    }
+
+    @Test
     fun replayExportUsesTheOriginalPathAfterActivityRecreation() {
         File(dir, "port.cfg").writeText("update_check = off\n")
         val source = File(dir, "fixture.rpy").apply { writeText("original replay bytes") }
@@ -69,11 +121,17 @@ class LauncherActivityTest {
         var request = 0
         ActivityScenario.launch(LauncherActivity::class.java).use { scenario ->
             compose.waitForIdle()
+            val library = loadReplay(scenario, source)
+            val replay = checkNotNull(library.state.items).single()
             scenario.onActivity { act ->
-                act.replayExport(ReplayItem(source.name, source.path))
+                act.replayExport(replay)
                 val picker = shadowOf(act).nextStartedActivityForResult
                 assertEquals(Intent.ACTION_CREATE_DOCUMENT, picker.intent.action)
                 request = picker.requestCode
+                act.replayDelete(replay)
+                act.saveImport(true)
+                assertFalse(ViewModelProvider(act)[ReplayLibrary::class.java].mutating)
+                assertFalse(saveTransfers.state.restoring)
             }
             scenario.recreate()
             compose.waitForIdle()
@@ -81,7 +139,63 @@ class LauncherActivityTest {
                 val result = Intent().setData(Uri.fromFile(target))
                 assertTrue(act.activityResultRegistry.dispatchResult(request, Activity.RESULT_OK, result))
             }
-            compose.waitUntil(5_000) { target.isFile && target.readText() == source.readText() }
+            awaitPublication { target.isFile && target.readText() == source.readText() }
+        }
+    }
+
+    @Test
+    fun reportsPickerResultDuringMutationWithoutTouchingDestination() {
+        File(dir, "port.cfg").writeText("update_check = off\n")
+        val source = File(dir, "fixture.rpy").apply { writeText("original replay bytes") }
+        val target = File(dir, "exported.rpy").apply { writeText("existing destination") }
+        val release = CountDownLatch(1)
+        ActivityScenario.launch(LauncherActivity::class.java).use { scenario ->
+            compose.waitForIdle()
+            val library = loadReplay(scenario, source)
+            try {
+                scenario.onActivity { act ->
+                    val replay = checkNotNull(library.state.items).single()
+                    act.replayExport(replay)
+                    val request = shadowOf(act).nextStartedActivityForResult.requestCode
+                    assertEquals(Intent.ACTION_CREATE_DOCUMENT, shadowOf(act).nextStartedActivity.action)
+                    library.mutate {
+                        check(release.await(10, TimeUnit.SECONDS))
+                        "mutation finished" to false
+                    }
+                    val result = Intent().setData(Uri.fromFile(target))
+                    assertTrue(act.activityResultRegistry.dispatchResult(request, Activity.RESULT_OK, result))
+                    act.replayWatch(replay)
+                    assertNull(shadowOf(act).nextStartedActivity)
+                    assertEquals(act.getString(R.string.replays_export_conflict), library.state.message)
+                    assertTrue(library.state.failed)
+                }
+            } finally {
+                release.countDown()
+            }
+            awaitPublication { !library.mutating }
+            scenario.onActivity { act ->
+                assertEquals(act.getString(R.string.replays_export_conflict),
+                    ViewModelProvider(act)[ReplayLibrary::class.java].state.message)
+            }
+            assertEquals("existing destination", target.readText())
+        }
+    }
+
+    private fun loadReplay(scenario: ActivityScenario<LauncherActivity>, source: File): ReplayLibrary {
+        lateinit var library: ReplayLibrary
+        scenario.onActivity { act ->
+            library = ViewModelProvider(act)[ReplayLibrary::class.java]
+            library.source { listOf(ReplayItem(source.name, source.path)) }
+            library.refresh()
+        }
+        awaitPublication { library.state.items?.singleOrNull()?.let(library::isCurrent) == true }
+        return library
+    }
+
+    private fun awaitPublication(condition: () -> Boolean) {
+        compose.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            condition()
         }
     }
 }

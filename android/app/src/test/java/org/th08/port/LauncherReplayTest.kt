@@ -4,6 +4,8 @@ import android.os.Looper
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -55,8 +57,11 @@ class LauncherReplayTest {
         results.add(listOf(ReplayItem("old.rpy", "/old.rpy", score = 3701)))
         awaitPublication { library.state.items?.firstOrNull()?.file == "old.rpy" }
         compose.onNodeWithText("3,701").assertIsDisplayed()
+        val watch = compose.onNodeWithText(resources.getString(R.string.replays_watch))
+        watch.assertIsEnabled()
 
         compose.runOnIdle { library.refresh() }
+        watch.assertIsNotEnabled()
         assertEquals(false, requests.poll(5, TimeUnit.SECONDS))
         compose.runOnIdle {
             library.pause(true)
@@ -69,6 +74,7 @@ class LauncherReplayTest {
         assertEquals(true, requests.poll())
         compose.onNodeWithText("3,701").assertIsDisplayed()
         compose.onNodeWithText("9,988").assertDoesNotExist()
+        watch.assertIsNotEnabled()
 
         val damaged = parseReplayList("""{"replays":[{"file":"broken.rpy","path":"/broken.rpy","error":"bad magic"}]}""")
         results.add(listOf(ReplayItem("new.rpy", "/new.rpy", score = 9812)) + damaged)
@@ -77,6 +83,7 @@ class LauncherReplayTest {
         compose.onNodeWithText("3,701").assertDoesNotExist()
         compose.onNodeWithText(resources.getString(R.string.replays_damaged)).assertIsDisplayed()
         assertFalse(library.state.busy)
+        watch.assertIsEnabled()
         val menus = compose.onAllNodesWithContentDescription(resources.getString(R.string.more))
         menus[menus.fetchSemanticsNodes().lastIndex].performClick()
         compose.onNodeWithText(resources.getString(R.string.last_failed_details)).performClick()

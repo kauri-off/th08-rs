@@ -155,8 +155,9 @@ internal fun rememberStats(request: StatsRequest, revision: Any, enabled: Boolea
         if (!enabled || key == loaded) return@LaunchedEffect
         val reply = load(request)
         coroutineContext.ensureActive()
-        if (reply.isSuccess || result?.isSuccess != true) result = reply
-        loaded = key
+        val complete = reply.getOrNull()?.has("sd_error") == false
+        if (complete || result?.getOrNull()?.has("sd_error") != false) result = reply
+        if (complete) loaded = key
     }
     return result
 }
