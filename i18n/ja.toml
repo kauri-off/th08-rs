@@ -86,6 +86,8 @@ help_retry = "このプレイをあきらめて最初からやり直します。
 help_quit = "このプレイを終えてタイトル画面に戻ります。"
 help_keep = "一時停止メニューに戻ります。"
 help_play = "この設定でゲームを始めます。"
+settings_picture = "映像"
+settings_advanced = "詳細"
 reset_page = "このページを初期設定に戻す…"
 reset_page_ask = "このページを初期設定に戻しますか？ もう一度押す"
 help_reset_page = "このページの設定をすべて初期値に戻します。"
@@ -720,11 +722,6 @@ help = "会話テキスト用の日本語フォント（ネイティブ版）"
 
 [entry.font.words]
 "" = "初期設定"
-
-[entry.slint_ui]
-label = "Slint の設定画面"
-summary = "移植版メニューの設定を新しい UI で表示します"
-help = "移植版メニューの設定画面を Slint で描画します（開発者向け）"
 
 [entry.pack]
 label = "表示パック"

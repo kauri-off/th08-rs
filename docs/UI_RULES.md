@@ -1,9 +1,10 @@
-# Port UI rules (Slint: `ui/*.slint`)
+# In-game Scene UI
 
 Sizes are mock-up points: 1 pt = 1 px at 1920×1080 (`portmenu::layout`). On a touch screen 120 pt ≥ 48 dp.
 
-**One component set.** Screens compose `ui/components.slint`; no screen draws its own control. Colours and faces only
-from `Tk` (`ui/tokens.slint`). Corners 0 (keycap 3). Text is a `Label` / `Ringed`, targets are a `Target`.
+The port menu builds Scene commands and hit regions in `src/platform/portmenu/scene_card.rs` and its
+`settings` module. `MenuModel` handles focus, navigation, settings changes and confirmations. `SceneRenderer`
+draws the commands on the game's GPU device, also used by the layout editor and gameplay overlays.
 
 **Grid.** A page has one label column and one value column. Label column = the widest unbreakable label piece + 24,
 at least 440 pt on wide panes (42 % of the content under 720 pt), at most 50 %. On a phone it is the longest whole label + 16, between 30 % and 36 % of the content, so sliders keep a long track; a label longer than that wraps between words. Values start at the value
@@ -25,12 +26,11 @@ phrases, with kinsoku (`th08-ui` `wrap.rs`).
 **Targets.** Every tap target on touch is at least 48 dp tall; steppers, choices and tabs also 48 dp wide. Exception:
 the list's paging margin.
 
-**Bars.** Tabs shrink to the least font (13 dp), then share the bar equally and wrap. Hints and the device line take two
-lines when one does not fit. A slider that does not fit the value column goes under its label.
+**Bars.** Tabs share the available width. Compact touch layouts use the selected tab's name and previous/next
+targets. Hints and the device line wrap where space permits.
 
-**Lists scroll.** A list longer than its pane is a `ScrollList`: key focus reveals its row; ▴ ▾ marks in the right
-margin show more content and page the list. A row less than 70 % in view fades out whole and takes no taps, on every
-list, so a half row never shows above the help line. The rule above the danger row is part of that row.
+**Lists scroll.** Key focus reveals its row. The paging marks also scroll the list. Touch drags coast and settle at
+a row boundary. Rows fade at the list edge, and hit regions stay inside the viewport.
 
 **Focus.** Exactly one focus bar, only after key or pad input. Pointer hover lights a row while it is there. Touch
 shows a pressed band, no bar. The first key after pointer or touch shows the bar and moves nothing.
@@ -57,5 +57,7 @@ quick settings in the right; on touch Resume keeps its band and tick.
 | Tap | activate what is under the finger |
 | Drag | scroll a list and change nothing; sideways on a slider track (past 8 pt) sets it |
 
-Checks: `uishots --only=slint` reads the layout from element queries (`slintui/check.rs`), and
-`crates/th08-tools/tests/slint_input.rs` injects each input (settings rows, card items, confirms).
+Run `uishots --only=portmenu` to check Scene layouts across window sizes, scales and languages. Pass an output
+directory to render PNGs. Scene tests exercise pointer and key input, compact tabs, scroll, the editor and GPU
+resource reuse. `tools/android/menu_check` checks input-to-present transitions on an emulator. With
+`SCENE_SCROLL=1` it also checks compact tabs and scroll inertia.

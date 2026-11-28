@@ -2,6 +2,7 @@
 use crate::scene::{Dir, Face};
 use crate::text::font;
 use std::collections::HashMap;
+use swash::FontRef;
 use swash::scale::image::Image;
 use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::{Cap, Command, Format, Join, Mask, Placement, Stroke, Vector};
@@ -13,8 +14,21 @@ const PAD: u32 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shape {
     // `sub` in steps of 1 / `SUB_STEPS` px.
-    Glyph { face: Face, id: u16, sub: u8 },
-    Arrow { dir: Dir },
+    Glyph {
+        face: Face,
+        fallback: bool,
+        id: u16,
+        sub: u8,
+    },
+    Arrow {
+        dir: Dir,
+    },
+    // A rounded rect `w` × `h` px with corner `r` px.
+    Round {
+        w: u16,
+        h: u16,
+        r: u16,
+    },
 }
 
 // `size` and `ring` in 1/64 px; ring 0 is the fill.
@@ -98,14 +112,19 @@ impl Atlas {
     }
 
     // The mask of `key` (None: nothing to draw), rasterised and placed on first use.
-    pub fn get(&mut self, key: Key, frame: u64) -> Result<Option<Slot>, Full> {
+    pub(crate) fn get(
+        &mut self,
+        key: Key,
+        frame: u64,
+        fallback_font: Option<FontRef<'static>>,
+    ) -> Result<Option<Slot>, Full> {
         if let Some(&slot) = self.map.get(&key) {
             if let Some(s) = slot {
                 self.touch(s.y, frame);
             }
             return Ok(slot);
         }
-        let Some((data, p)) = self.raster(key) else {
+        let Some((data, p)) = self.raster(key, fallback_font) else {
             self.map.insert(key, None);
             return Ok(None);
         };
@@ -184,29 +203,37 @@ impl Atlas {
         Some(i)
     }
 
-    fn raster(&mut self, key: Key) -> Option<(Vec<u8>, Placement)> {
+    fn raster(
+        &mut self,
+        key: Key,
+        fallback_font: Option<FontRef<'static>>,
+    ) -> Option<(Vec<u8>, Placement)> {
         let size = key.size as f32 / 64.0;
         let ring = key.ring as f32 / 64.0;
         match key.shape {
-            Shape::Glyph { face, id, sub } => self.glyph(face, id, sub, size, ring),
+            Shape::Glyph {
+                face,
+                fallback,
+                id,
+                sub,
+            } => {
+                let f = if fallback { fallback_font? } else { font(face) };
+                self.glyph(f, id, sub, size, ring)
+            }
             Shape::Arrow { dir } => arrow(dir, size, ring),
+            Shape::Round { w, h, r } => round(f32::from(w), f32::from(h), f32::from(r), ring),
         }
     }
 
     fn glyph(
         &mut self,
-        face: Face,
+        font: FontRef<'_>,
         id: u16,
         sub: u8,
         size: f32,
         ring: f32,
     ) -> Option<(Vec<u8>, Placement)> {
-        let mut scaler = self
-            .scale
-            .builder(font(face))
-            .size(size)
-            .hint(false)
-            .build();
+        let mut scaler = self.scale.builder(font).size(size).hint(false).build();
         let offset = Vector::new(f32::from(sub) / SUB_STEPS, 0.0);
         let mut render = Render::new(&[Source::Outline]);
         render.format(Format::Alpha).offset(offset);
@@ -278,4 +305,40 @@ fn arrow(dir: Dir, size: f32, ring: f32) -> Option<(Vec<u8>, Placement)> {
     b.placement = p;
     b.data = std::mem::take(&mut fill);
     Some(union(a, &b))
+}
+
+// Filled, or with `ring` > 0 a stroke that wide inside the edge.
+fn round(w: f32, h: f32, r: f32, ring: f32) -> Option<(Vec<u8>, Placement)> {
+    if w < 1.0 || h < 1.0 {
+        return None;
+    }
+    let ring = ring.min(w.min(h) * 0.5);
+    let i = ring / 2.0;
+    let (x0, y0, x1, y1) = (i, i, w - i, h - i);
+    let r = (r - i).clamp(0.0, ((x1 - x0) / 2.0).min((y1 - y0) / 2.0));
+    // A quarter circle as one cubic.
+    let k = r * 0.552_284_8;
+    let v = Vector::new;
+    let path = [
+        Command::MoveTo(v(x0 + r, y0)),
+        Command::LineTo(v(x1 - r, y0)),
+        Command::CurveTo(v(x1 - r + k, y0), v(x1, y0 + r - k), v(x1, y0 + r)),
+        Command::LineTo(v(x1, y1 - r)),
+        Command::CurveTo(v(x1, y1 - r + k), v(x1 - r + k, y1), v(x1 - r, y1)),
+        Command::LineTo(v(x0 + r, y1)),
+        Command::CurveTo(v(x0 + r - k, y1), v(x0, y1 - r + k), v(x0, y1 - r)),
+        Command::LineTo(v(x0, y0 + r)),
+        Command::CurveTo(v(x0, y0 + r - k), v(x0 + r - k, y0), v(x0 + r, y0)),
+        Command::Close,
+    ];
+    let mut mask = Mask::new(&path[..]);
+    mask.format(Format::Alpha);
+    if ring > 0.0 {
+        let mut stroke = Stroke::new(ring);
+        stroke.join(Join::Round);
+        mask.style(stroke);
+    }
+    let (data, mut p) = mask.render();
+    p.top = -p.top;
+    (p.width > 0).then_some((data, p))
 }

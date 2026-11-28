@@ -1,4 +1,4 @@
-//! The port UI's design system (launcher, port menu, touch-layout editor): lacquer palette, serif face, type and spacing scales, egui style, painted widgets.
+//! Launcher palette, typography, egui style and painted widgets.
 
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Galley, Margin, Painter, Pos2, Rect, Response,
@@ -41,11 +41,6 @@ pub const RAISED_HOVER: Color32 = PRESSED;
 pub const OUTLINE: Color32 = EDGE;
 pub const TEXT_WEAK: Color32 = HELP;
 pub const FOCUS: Color32 = ACCENT;
-
-// Dims the game picture under the menu (16:9 and phone), and the 4:3 playfield behind the list.
-pub const WASH: Color32 = Color32::from_rgba_premultiplied(3, 0, 1, 128);
-pub const WASH_DEEP: Color32 = Color32::from_rgba_premultiplied(4, 1, 2, 184);
-pub const SCRIM: Color32 = WASH;
 
 // Type scale, points (= dp on touch screens) for the egui-flow screens.
 pub const SMALL: f32 = 14.0;
@@ -94,21 +89,6 @@ pub fn add_serif(fonts: &mut egui::FontDefinitions) {
             .cloned(),
     );
     fonts.families.insert(serif_family(), fam);
-}
-
-// A desktop window this many times 640×480 (in OS points) shows the UI at the OS scale; bigger windows grow it.
-const DESKTOP_FIT: f32 = 1.75;
-const DESKTOP_MAX_GROW: f32 = 1.5;
-
-// Window px per point for a `sw`×`sh` px area. Touch screens: the display density (dp) or the 640×480 fit when
-// bigger. Desktop: the OS scale, growing with the window up to 1.5×, shrinking only for windows under 640×480 pt.
-pub fn ppp(sw: f32, sh: f32, density: f32, touch: bool) -> f32 {
-    let fit = (sw / 640.0).min(sh / 480.0);
-    if touch {
-        return fit.max(0.5).max(density);
-    }
-    let grow = (fit / (DESKTOP_FIT * density)).clamp(1.0, DESKTOP_MAX_GROW);
-    (density * grow).min(fit).max(0.5)
 }
 
 // Widget size and input for one screen.
@@ -703,22 +683,6 @@ pub fn focus(p: &Painter, band: Rect, tick_w: f32, pressed: bool) {
     tick(p, band, tick_w);
 }
 
-// The same over the 4:3 playfield: lavender 16 → 4 % left to right instead of the band.
-pub fn focus_over_game(p: &Painter, band: Rect, tick_w: f32) {
-    let a = ACCENT.gamma_multiply(0.16);
-    let b = ACCENT.gamma_multiply(0.04);
-    let mut m = egui::Mesh::default();
-    m.colored_vertex(band.left_top(), a);
-    m.colored_vertex(band.right_top(), b);
-    m.colored_vertex(band.right_bottom(), b);
-    m.colored_vertex(band.left_bottom(), a);
-    m.add_triangle(0, 1, 2);
-    m.add_triangle(0, 2, 3);
-    p.add(m);
-    tick(p, band, tick_w);
-}
-
-// The lavender focus tick at the band's left edge, 60 % of its height.
 pub fn tick(p: &Painter, band: Rect, w: f32) {
     let h = band.height() * 0.6;
     let r = Rect::from_min_size(pos2(band.min.x, band.center().y - h / 2.0), vec2(w, h));
@@ -862,18 +826,6 @@ pub fn key_hints_fit(p: &Painter, pos: Pos2, items: &[(&str, &str)], size: f32, 
         n += 1;
     }
     key_hints(p, pos, &items[..n], size)
-}
-
-// A filled pad disc with its button letter (A / B / ≡).
-pub fn pad_disc(p: &Painter, c: Pos2, size: f32, label: &str) {
-    p.circle_filled(c, size * 0.7, Color32::from_rgb(0xe6, 0xe0, 0xea));
-    p.text(
-        c,
-        egui::Align2::CENTER_CENTER,
-        label,
-        sans(size * 0.8),
-        PANEL,
-    );
 }
 
 pub use crate::settings_store::{Ctl, CtlOut};
@@ -1157,24 +1109,6 @@ fn choice_layout(p: &Painter, words: &[String], st: &CtlStyle, room: f32) -> (Ve
     (v, lines)
 }
 
-// The widest single choice word of `ctl` (0 for other controls): a column narrower than this cannot hold it.
-pub fn widest_word(p: &Painter, ctl: &Ctl, st: &CtlStyle) -> f32 {
-    match ctl {
-        Ctl::Choices { words, .. } if words.len() <= MAX_WORDS && !st.one_line => words
-            .iter()
-            .map(|w| {
-                let x = p.layout_no_wrap(w.clone(), serif(st.size), TEXT).size().x;
-                if st.cells {
-                    st.cell_w.max(x + word_gap(st))
-                } else {
-                    x
-                }
-            })
-            .fold(0.0, f32::max),
-        _ => 0.0,
-    }
-}
-
 // The height a control needs in a row `w` points wide.
 pub fn ctl_height(p: &Painter, ctl: &Ctl, st: &CtlStyle, w: f32) -> f32 {
     match ctl {
@@ -1295,29 +1229,6 @@ pub fn drag(ui: &Ui, id: egui::Id, r: Rect) -> Option<f32> {
         return Some(((x - r.min.x) / r.width()).clamp(0.0, 1.0));
     }
     None
-}
-
-// A rectangle of `color` whose edges fade out over `feather` (the soft wash behind the 4:3 list).
-pub fn soft_rect(p: &Painter, rect: Rect, feather: f32, color: Color32) {
-    let inner = rect.shrink(feather);
-    let clear = Color32::TRANSPARENT;
-    let xs = [rect.min.x, inner.min.x, inner.max.x, rect.max.x];
-    let ys = [rect.min.y, inner.min.y, inner.max.y, rect.max.y];
-    let mut m = egui::Mesh::default();
-    for (j, &y) in ys.iter().enumerate() {
-        for (i, &x) in xs.iter().enumerate() {
-            let solid = (1..=2).contains(&i) && (1..=2).contains(&j);
-            m.colored_vertex(pos2(x, y), if solid { color } else { clear });
-        }
-    }
-    for j in 0..3u32 {
-        for i in 0..3u32 {
-            let a = j * 4 + i;
-            m.add_triangle(a, a + 1, a + 5);
-            m.add_triangle(a, a + 5, a + 4);
-        }
-    }
-    p.add(m);
 }
 
 // A scroll area's edges: the rows fade into the panel over 38 points where more content lies beyond the edge, with
@@ -1447,18 +1358,5 @@ mod tests {
         assert!(!i.lit(2) && !i.bar());
         i.end();
         assert_eq!(i.hovered(), None);
-    }
-
-    #[test]
-    fn scale() {
-        assert_eq!(ppp(1120.0, 840.0, 1.0, false), 1.0);
-        assert!((ppp(1280.0, 960.0, 1.0, false) - 2.0 / 1.75).abs() < 1e-4);
-        assert!((ppp(2000.0, 1200.0, 1.0, false) - 2.5 / 1.75).abs() < 1e-4);
-        assert_eq!(ppp(3840.0, 2160.0, 1.0, false), 1.5);
-        assert!((ppp(3840.0, 2160.0, 2.0, false) - 2.0 * 4.5 / 3.5).abs() < 1e-4);
-        assert_eq!(ppp(640.0, 480.0, 1.0, false), 1.0);
-        assert_eq!(ppp(400.0, 300.0, 1.0, false), 0.625);
-        assert_eq!(ppp(2400.0, 1080.0, 2.625, true), 2.625);
-        assert_eq!(ppp(2560.0, 1600.0, 2.0, true), 1600.0 / 480.0);
     }
 }

@@ -1,4 +1,4 @@
-//! Layout check of an egui frame (launcher, port menu): clipped or overlapping text, stock egui visuals, old colours.
+//! Layout check of a launcher frame: clipped or overlapping text, stock egui visuals, old colours.
 
 use egui::epaint::{ClippedShape, Shape};
 use egui::{Color32, Rect};
@@ -52,10 +52,10 @@ impl Kind {
 }
 
 #[derive(Clone, Debug)]
-pub struct Issue {
+pub struct Issue<R = Rect> {
     pub kind: Kind,
     pub what: String,
-    pub rect: Rect,
+    pub rect: R,
 }
 
 // Style slots whose stock egui look the port never shows; a shape painted in one of them is a stock widget.
@@ -184,16 +184,6 @@ pub fn scrolls(ctx: &egui::Context) -> Vec<Scroll> {
     ctx.data(|d| d.get_temp::<(u64, Vec<Scroll>)>(egui::Id::unique("uicheck scroll")))
         .filter(|v| v.0 == last)
         .map(|v| v.1)
-        .unwrap_or_default()
-}
-
-// The rows of a paged list shown this pass (index, rect) and how many it has.
-pub fn note_rows(ctx: &egui::Context, shown: Vec<(usize, Rect)>, total: usize) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("uicheck rows"), (shown, total)));
-}
-
-pub fn rows(ctx: &egui::Context) -> (Vec<(usize, Rect)>, usize) {
-    ctx.data(|d| d.get_temp(egui::Id::unique("uicheck rows")))
         .unwrap_or_default()
 }
 

@@ -1,6 +1,6 @@
 #!/bin/bash
-# usage: tools/android/menu_check [OUT_DIR] — the in-game menu on an emulator with real touch on egui and Slint: each tap, with nothing sent after it, must present its screen. Run as a q emu job.
-# Needs the game files (TH08_DIR, else TH08_GAME_SRC in packaging/local/local.env); without them it skips (exit 0; TH08_REQUIRE_DATA=1: exit 1). PROBE=1: screenshots only.
+# usage: tools/android/menu_check [OUT_DIR] — the in-game menu on an emulator: each touch or key input must present its screen. SCENE_SCROLL=1: verify compact tabs and touch inertia.
+# Needs the game files (TH08_DIR, else TH08_GAME_SRC in packaging/local/local.env); without them it skips (exit 0; TH08_REQUIRE_DATA=1: exit 1). PROBE=1: stop after capturing the card, settings and Back.
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 source re/tools/localenv.sh
@@ -10,76 +10,180 @@ if [[ -z $SRC || ! -e $SRC ]]; then
   [[ ${TH08_REQUIRE_DATA:-} == 1 ]] && exit 1
   exit 0
 fi
-: "${QEMU_PORT:?run as a q emu job}"
+: "${QEMU_PORT:?set QEMU_PORT to the emulator console port}"
 D=${1:-target/android/menu_check}
 mkdir -p "$D" target/android || exit 1
 exec {lock}>target/android/menu_check.lock || exit 1
 flock -x "$lock" || exit 1
-# Screen points on the th08dbg AVD (2400x1080, landscape, split menu).
-SETTINGS="300 667" TAB="220 383" BACK="220 105" RETRY="300 826" KEEP="300 826" RESUME="300 525"
 SDK=${ANDROID_SDK:-$HOME/.local/share/android-sdk/Sdk}; A="$SDK/platform-tools/adb -s emulator-$QEMU_PORT"; PKG=org.th08.port.debug
-export TARGETS=x86_64
+export TARGETS=x86_64 TH08_ANDROID_PROFILE=dev
 unset DATA PACKED
 if [[ -f $SRC/th08.pak ]]; then export PACKED=$SRC; else export DATA=$SRC; fi
 tools/android/run_debug.sh build || exit 1
-env -u WAYLAND_DISPLAY "$SDK/emulator/emulator" -avd th08dbg -port "$QEMU_PORT" -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$D/emu.log" 2>&1 &
+env -u DISPLAY -u WAYLAND_DISPLAY "$SDK/emulator/emulator" -avd th08dbg -port "$QEMU_PORT" -no-window -no-audio -no-boot-anim -read-only -no-snapshot -gpu swiftshader_indirect > "$D/emu.log" 2>&1 &
 E=$!; LOGCAT=
-trap '[[ -n $LOGCAT ]] && kill $LOGCAT 2>/dev/null; kill $E 2>/dev/null' EXIT
+trap '[[ -n $LOGCAT ]] && kill $LOGCAT 2>/dev/null; kill "$E" 2>/dev/null; wait "$E" 2>/dev/null' EXIT
 $A wait-for-device; until [[ $($A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do sleep 2; done
+if [[ ${SCENE_SCROLL:-} == 1 ]]; then
+  $A shell wm size 1080x2400 || exit 1
+  $A shell wm density 480 || exit 1
+fi
 $A install -r target/android/th08-debug.apk || exit 1
 fail=0
 shot() { $A exec-out screencap -p > "$D/$1.png"; }
 log=
 count() { grep -c -- "$1" "$log"; }
-# Taps once, sends nothing else, and waits for one more presented "$3" line.
-expect_tap() {
-  local x=$1 y=$2 pat=$3 n i
+# Sends one input and waits for one more matching present log.
+expect_input() {
+  local pat=$1 n i
+  shift
   n=$(count "$pat")
-  $A shell input tap "$x" "$y"
+  $A shell input "$@" || return 1
   for i in {1..40}; do
-    (( $(count "$pat") > n )) && { echo "ok   $ui: $pat"; return 0; }
+    (( $(count "$pat") > n )) && { echo "ok $* -> $pat"; return 0; }
     sleep 0.25
   done
-  echo "FAIL $ui: no frame for '$pat' after one tap at $x,$y"; fail=1; shot "fail_${ui}_${pat//[^a-z]/_}"; return 1
+  echo "FAIL: no frame for '$pat' after input $*"; fail=1; shot "fail_scene_${pat//[^a-z]/_}"; return 1
 }
-for ui in egui slint; do
-  $A shell am force-stop $PKG; $A logcat -c
-  log=$D/$ui.log; $A logcat -v brief -s th08:I RustStdoutStderr:I AndroidRuntime:E ActivityManager:E > "$log" & LOGCAT=$!
-  $A shell am start -n $PKG/org.th08.port.LauncherActivity; sleep 12
-  if [[ $ui == slint ]]; then
-    $A shell run-as $PKG sh -c "'i=0; while [ \$i -lt 120 ]; do echo slint_ui=on > files/launch.cfg; i=\$((i+1)); sleep 0.05; done'" &
-    sleep 1
-  fi
-  $A shell input tap 907 2011; sleep 22
-  # Through the title and select screens before the attract demo starts: the demo's card has no Retry.
-  for i in {1..7}; do $A shell input tap 2239 803; sleep 1.8; done
-  sleep 8
-  shot ${ui}_game
-  for i in 1 2 3 4 5 6; do
-    $A shell input tap 216 110; sleep 6
-    (( $(count 'menu-open') > 0 )) && break
-  done
-  shot ${ui}_card
-  if [[ ${PROBE:-} == 1 ]]; then
-    $A shell input tap 250 1020; sleep 4; shot ${ui}_settings
-    $A shell input keyevent KEYCODE_BACK; sleep 4; shot ${ui}_back
-    kill $LOGCAT; LOGCAT=; continue
-  fi
-  expect_tap $SETTINGS "card>settings ui=$ui"; sleep 1; shot ${ui}_settings
-  expect_tap $TAB "tab ui=$ui"; sleep 1; shot ${ui}_tab
-  expect_tap $BACK "settings>card ui=$ui"; sleep 1
-  expect_tap $RETRY "card>confirm ui=$ui"; sleep 1; shot ${ui}_confirm
-  expect_tap $KEEP "confirm>card ui=$ui"; sleep 1
-  expect_tap $RESUME "menu-resume ui=$ui"; sleep 3
-  kill $LOGCAT; LOGCAT=
-  grep -E 'panic|FATAL|ANR in' "$log" && fail=1
-  if [[ $ui == slint ]]; then
-    (( $(count 'slintui build: menu') > 0 )) || { echo "FAIL slint path did not run"; fail=1; }
-    n=$(sed -n 's/.*slintui session: pass n=\([0-9]*\).*/\1/p' "$log" | tail -1)
-    echo "slint passes in the session: ${n:-none}"
-    (( ${n:-0} > 0 && ${n:-0} < 400 )) || { echo "FAIL menu pass count ${n:-none}: spinning or missing"; fail=1; }
-  fi
+expect_tap() {
+  local at
+  at=$(sed -nE "s/.*scene target: $1 ([0-9]+ [0-9]+)$/\1/p" "$log" | tail -n 1)
+  [[ -n $at ]] || { echo "FAIL: no rendered $1 target"; return 1; }
+  expect_input "$2" touchscreen tap $at
+}
+picture_idle() {
+  sed -nE 's/.*scene settings: (tab=2 offset=0\.00 phase=idle viewport=[0-9]+,[0-9]+,[0-9]+,[0-9]+).*/\1/p' | tail -n 1
+}
+play_center() {
+  python3 - "$SDK/platform-tools/adb" "emulator-$QEMU_PORT" <<'PLAY'
+import re
+import subprocess
+import sys
+from xml.etree import ElementTree
+
+adb, serial = sys.argv[1:]
+try:
+    dump = subprocess.check_output([adb, "-s", serial, "exec-out", "uiautomator", "dump", "/dev/tty"], timeout=12)
+except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+    sys.exit(1)
+hierarchy = re.search(rb"<hierarchy\b.*?</hierarchy>", dump, re.S)
+if hierarchy is not None:
+    for node in ElementTree.fromstring(hierarchy.group()).iter("node"):
+        if {node.get("text"), node.get("content-desc")} & {"Play", "Играть", "プレイ"}:
+            left, top, right, bottom = map(int, re.findall(r"\d+", node.attrib["bounds"]))
+            if right > left and bottom > top:
+                print((left + right) // 2, (top + bottom) // 2)
+                sys.exit(0)
+sys.exit(1)
+PLAY
+}
+$A shell am force-stop $PKG; $A logcat -c
+log=$D/scene.log; $A logcat -v threadtime -s th08:I RustStdoutStderr:I AndroidRuntime:E ActivityManager:E > "$log" & LOGCAT=$!
+$A shell am start -n $PKG/org.th08.port.LauncherActivity; sleep 12
+play=
+for attempt in {1..8}; do
+  play=$(play_center) && break
+  sleep 1
 done
+[[ -n $play ]] || { echo 'FAIL: no Play button in launcher hierarchy'; exit 1; }
+flags='stage=1\ninvuln=on\ntouch=on'
+if [[ ${SCENE_SCROLL:-} == 1 ]]; then
+  flags+='\nscreen_margin=16'
+fi
+$A shell run-as $PKG sh -c "'i=0; while [ \$i -lt 120 ]; do printf \"$flags\\n\" > files/launch.cfg; i=\$((i+1)); sleep 0.05; done'" &
+sleep 1
+$A shell input tap $play || exit 1
+for i in {1..240}; do
+  grep -Eq 'scene [01] -> 2' "$log" && break
+  sleep 0.5
+done
+grep -Eq 'scene [01] -> 2' "$log" || { echo 'FAIL: game did not reach a stage'; exit 1; }
+if [[ ${SCENE_SCROLL:-} == 1 ]]; then
+  expect_input 'menu-open cold ui=scene' keyboard keyevent KEYCODE_F1 || exit 1
+  $A shell input keyboard keyevent KEYCODE_DPAD_DOWN KEYCODE_DPAD_DOWN
+  expect_input 'card>settings ui=scene' keyboard keyevent KEYCODE_ENTER || exit 1
+  expect_input 'tab ui=scene' keyboard keyevent KEYCODE_E || exit 1
+  expect_input 'tab ui=scene' keyboard keyevent KEYCODE_E || exit 1
+  resize_start=$(wc -l < "$log")
+  old_idle=$(head -n "$resize_start" "$log" | picture_idle)
+  [[ -n $old_idle ]] || { echo 'FAIL: no Picture viewport before resize'; exit 1; }
+  $A shell wm size 480x720 || exit 1
+  $A shell dumpsys window displays > "$D/display.txt" || exit 1
+  for i in {1..40}; do
+    grep -q '480dpi cur=720x480 app=720x480' "$D/display.txt" && break
+    sleep 0.25
+    $A shell dumpsys window displays > "$D/display.txt" || exit 1
+  done
+  grep -q '480dpi cur=720x480 app=720x480' "$D/display.txt" ||
+    { echo 'FAIL: expected 720×480 at 480 dpi'; exit 1; }
+  for i in {1..40}; do
+    resized_idle=$(tail -n "+$((resize_start+1))" "$log" | picture_idle)
+    [[ -n $resized_idle && $resized_idle != "$old_idle" ]] && break
+    sleep 0.25
+  done
+  [[ -n $resized_idle && $resized_idle != "$old_idle" ]] || { echo 'FAIL: no new Picture viewport after resize'; exit 1; }
+  viewport=${resized_idle##*viewport=}
+  IFS=, read -r x y w h <<< "$viewport"
+  for tab in 1 2; do
+    tab_start=$(wc -l < "$log")
+    arrow_x=$((x+72))
+    [[ $tab != 2 ]] || arrow_x=$((x+w-216))
+    expect_input 'tab ui=scene' touchscreen tap "$arrow_x" "$((y-72))" || exit 1
+    tail -n "+$((tab_start+1))" "$log" | grep -q "scene settings: tab=$tab offset=0.00 phase=idle viewport=$viewport" ||
+      { echo "FAIL: compact arrow did not select tab $tab"; exit 1; }
+  done
+  swipe_start=$(wc -l < "$log")
+  $A shell input touchscreen swipe "$((x+w/5))" "$((y+h/2))" "$((x+w/5))" "$((y+h/2-105))" 85 || exit 1
+  sleep 3
+  {
+    printf '%s\n' "$resized_idle"
+    tail -n "+$((swipe_start+1))" "$log" | sed -n 's/.*scene settings: tab=2 /tab=2 /p'
+  } | tee "$D/offsets.txt"
+  awk -v viewport="viewport=$viewport" -f tools/android/scene_scroll_trace.awk "$D/offsets.txt" ||
+    { echo 'FAIL: expected zero, drag, coast and settled offsets'; exit 1; }
+  card_start=$(wc -l < "$log")
+  expect_input 'settings>card ui=scene' keyevent KEYCODE_BACK || exit 1
+  at=$(tail -n "+$((card_start+1))" "$log" | sed -nE 's/.*scene target: settings ([0-9]+ [0-9]+)$/\1/p' | tail -n 1)
+  read -r sx sy <<< "$at"
+  if [[ -z $sx || -z $sy ]] || (( sx >= 720 || sy >= 480 )); then
+    echo "FAIL: returned compact card has no on-screen Settings target (at: ${at:-missing})"
+    shot fail_compact_card
+    exit 1
+  fi
+  expect_input 'card>settings ui=scene' touchscreen tap "$sx" "$sy" || exit 1
+  expect_input 'settings>card ui=scene' keyevent KEYCODE_BACK || exit 1
+  grep -Ei 'panicked|fatal exception|fatal signal|ANR in' "$log" && exit 1
+  echo "Scene Settings emulator drag PASS ($D/offsets.txt)"
+  exit 0
+fi
+shot scene_game
+expect_input 'menu-open cold ui=scene' keyboard keyevent KEYCODE_F1 || exit 1
+shot scene_card
+expect_tap settings 'card>settings ui=scene' || exit 1
+shot scene_settings
+if [[ ${PROBE:-} == 1 ]]; then
+  expect_input 'settings>card ui=scene' keyevent KEYCODE_BACK || exit 1
+  shot scene_back
+  exit 0
+fi
+expect_tap tab 'tab ui=scene' || exit 1
+shot scene_tab
+expect_tap back 'settings>card ui=scene' || exit 1
+for key in KEYCODE_X KEYCODE_DEL KEYCODE_BUTTON_B KEYCODE_BACK; do
+  expect_tap settings 'card>settings ui=scene' || exit 1
+  case $key in
+    KEYCODE_BACK) expect_input 'settings>card ui=scene' keyevent "$key" || exit 1 ;;
+    KEYCODE_BUTTON_B) expect_input 'settings>card ui=scene' gamepad keyevent "$key" || exit 1 ;;
+    *) expect_input 'settings>card ui=scene' keyboard keyevent "$key" || exit 1 ;;
+  esac
+done
+expect_tap retry 'card>confirm ui=scene' || exit 1
+shot scene_confirm
+expect_tap keep 'confirm>card ui=scene' || exit 1
+expect_tap resume 'menu-resume ui=scene' || exit 1
+kill $LOGCAT; LOGCAT=
+grep -Ei 'panicked|fatal exception|fatal signal|ANR in' "$log" && fail=1
+
 $A shell am force-stop $PKG
 [[ $fail == 0 ]] && echo "menu_check PASS" || echo "menu_check FAIL"
 exit $fail

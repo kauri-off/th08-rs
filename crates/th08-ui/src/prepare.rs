@@ -1,6 +1,6 @@
 //! Turns a Scene into vertices, pipeline batches and atlas uploads, on the CPU.
 use crate::atlas::{Atlas, Full, Key, SUB_STEPS, Shape, Slot};
-use crate::scene::{Arrow, Cmd, Color, Rect, Ring, Scene, Text};
+use crate::scene::{Arrow, Cmd, Color, Rect, Ring, Round, Scene, Text};
 use crate::text::Shaper;
 use bytemuck::{Pod, Zeroable};
 
@@ -64,6 +64,11 @@ impl Prepare {
         }
     }
 
+    pub fn set_fallback(&mut self, data: Option<&'static [u8]>) {
+        self.shaper.set_fallback(data);
+        self.atlas.reset(self.atlas.size());
+    }
+
     // Builds the frame. A full atlas is emptied once and the frame built again; if that is not enough it grows
     // up to the limit, and at the limit the masks that do not fit are left out and counted in `dropped`.
     pub fn run(&mut self, scene: &Scene, target: (u32, u32)) {
@@ -101,6 +106,12 @@ impl Prepare {
                 Cmd::Rect { rect, color } => self.rect(*rect, *color),
                 Cmd::Text(t) => self.text(t)?,
                 Cmd::Arrow(a) => self.arrow(a)?,
+                Cmd::Round(r) => self.round(r)?,
+                Cmd::Polygon {
+                    shape,
+                    fill,
+                    stroke,
+                } => self.polygon(shape.points(), *fill, *stroke),
                 Cmd::PushClip(r) => self.push_clip(*r),
                 Cmd::PopClip => {
                     if self.clips.len() > 1 {
@@ -144,12 +155,7 @@ impl Prepare {
         if scissor[2] == 0 || scissor[3] == 0 {
             return;
         }
-        let (w, h) = (self.target.0 as f32, self.target.1 as f32);
-        let v = |x: f32, y: f32, u: f32, t: f32| Vertex {
-            pos: [x / w * 2.0 - 1.0, 1.0 - y / h * 2.0],
-            uv: [u, t],
-            color: color.0,
-        };
+        let v = |x, y, u, t| Self::vertex(self.target, [x, y], [u, t], color);
         let first = self.verts.len() as u32;
         let [u0, t0, u1, t1] = uv;
         self.verts.extend_from_slice(&[
@@ -160,19 +166,97 @@ impl Prepare {
             v(x1, y0, u1, t0),
             v(x1, y1, u1, t1),
         ]);
+        self.batch(pipe, first, scissor);
+    }
+
+    fn vertex(target: (u32, u32), [x, y]: [f32; 2], uv: [f32; 2], color: Color) -> Vertex {
+        Vertex {
+            pos: [
+                x / target.0 as f32 * 2.0 - 1.0,
+                1.0 - y / target.1 as f32 * 2.0,
+            ],
+            uv,
+            color: color.0,
+        }
+    }
+
+    fn batch(&mut self, pipe: Pipe, first: u32, scissor: [u32; 4]) {
+        let count = self.verts.len() as u32 - first;
         match self.batches.last_mut() {
-            Some(b) if b.pipe == pipe && b.scissor == scissor => b.count += 6,
+            Some(b) if b.pipe == pipe && b.scissor == scissor => b.count += count,
             _ => self.batches.push(Batch {
                 pipe,
                 first,
-                count: 6,
+                count,
                 scissor,
             }),
         }
     }
 
+    fn polygon(&mut self, points: &[[f32; 2]], fill: Color, stroke: Option<Ring>) {
+        let scissor = self.scissor();
+        if scissor[2] == 0 || scissor[3] == 0 {
+            return;
+        }
+        let Some(p) = Convex::new(points, self.scale) else {
+            return;
+        };
+        let first = self.verts.len() as u32;
+        let target = self.target;
+        let mut triangle = |vertices: [([f32; 2], Color); 3]| {
+            self.verts
+                .extend(vertices.map(|(pos, color)| Self::vertex(target, pos, [0.0; 2], color)));
+        };
+        let band = |edge: usize, inner: (f32, Color), outer: (f32, Color)| {
+            let next = (edge + 1) % p.len;
+            let a = p.vertex(edge, inner);
+            let b = p.vertex(next, inner);
+            let c = p.vertex(edge, outer);
+            let d = p.vertex(next, outer);
+            [[a, b, c], [c, b, d]]
+        };
+
+        if fill.0[3] != 0 {
+            let inside = (-0.5, fill);
+            for i in 1..p.len - 1 {
+                triangle([
+                    p.vertex(0, inside),
+                    p.vertex(i, inside),
+                    p.vertex(i + 1, inside),
+                ]);
+            }
+            for i in 0..p.len {
+                band(i, inside, (0.5, fill.fade(0.0)))
+                    .into_iter()
+                    .for_each(&mut triangle);
+            }
+        }
+        if let Some(Ring { color, width }) = stroke {
+            let transparent = color.fade(0.0);
+            let peak = color.fade(width);
+            let edge = (width - 1.0) / 2.0;
+            let fringe = (width + 1.0) / 2.0;
+            for i in 0..p.len {
+                band(i, (-fringe, transparent), (-edge.max(0.0), peak))
+                    .into_iter()
+                    .for_each(&mut triangle);
+                if edge > 0.0 {
+                    band(i, (-edge, peak), (edge, peak))
+                        .into_iter()
+                        .for_each(&mut triangle);
+                }
+                band(i, (edge.max(0.0), peak), (fringe, transparent))
+                    .into_iter()
+                    .for_each(&mut triangle);
+            }
+        }
+        if self.verts.len() as u32 != first {
+            self.batch(Pipe::Solid, first, scissor);
+        }
+    }
+
     fn slot(&mut self, key: Key) -> Result<Option<Slot>, Full> {
-        match self.atlas.get(key, self.frame) {
+        match self.atlas.get(key, self.frame, self.shaper.fallback()) {
             Err(Full) if self.dropping => {
                 self.dropped += 1;
                 Ok(None)
@@ -212,6 +296,7 @@ impl Prepare {
             let key = Key {
                 shape: Shape::Glyph {
                     face: t.face,
+                    fallback: g.fallback,
                     id: g.id,
                     sub,
                 },
@@ -221,6 +306,33 @@ impl Prepare {
             if let Some(s) = self.slot(key)? {
                 self.mask(s, whole, oy - (g.y * size_px).round(), color);
             }
+        }
+        Ok(())
+    }
+
+    // Placed on whole pixels, so one mask serves a size wherever it sits.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "UI shapes are far below 65536 px"
+    )]
+    fn round(&mut self, r: &Round) -> Result<(), Full> {
+        let s = self.scale;
+        let (x0, y0) = ((r.rect.x * s).round(), (r.rect.y * s).round());
+        let (x1, y1) = (
+            ((r.rect.x + r.rect.w) * s).round(),
+            ((r.rect.y + r.rect.h) * s).round(),
+        );
+        let key = Key {
+            shape: Shape::Round {
+                w: px(x1 - x0) as u16,
+                h: px(y1 - y0) as u16,
+                r: px((r.radius * s).round()) as u16,
+            },
+            size: 64,
+            ring: r.stroke.map_or(0, |w| q64(w).max(1)),
+        };
+        if let Some(slot) = self.slot(key)? {
+            self.mask(slot, x0, y0, r.color);
         }
         Ok(())
     }
@@ -246,6 +358,64 @@ impl Prepare {
             self.mask(s, x, y, a.color);
         }
         Ok(())
+    }
+}
+
+struct Convex {
+    len: usize,
+    points: [[f32; 2]; 4],
+    joins: [[f32; 2]; 4],
+    inset: f32,
+}
+
+impl Convex {
+    fn new(vertices: &[[f32; 2]], scale: f32) -> Option<Self> {
+        let len = vertices.len();
+        let mut points = [[0.0; 2]; 4];
+        let mut centre = [0.0; 2];
+        for (p, &[x, y]) in points.iter_mut().zip(vertices) {
+            *p = [x * scale, y * scale];
+            centre[0] += p[0] / len as f32;
+            centre[1] += p[1] / len as f32;
+        }
+        let mut normals = [[0.0; 2]; 4];
+        let mut inset = f32::INFINITY;
+        for i in 0..len {
+            let [x, y] = points[i];
+            let [u, v] = points[(i + 1) % len];
+            let (dx, dy) = (u - x, v - y);
+            let length = (dx * dx + dy * dy).sqrt();
+            if !length.is_finite() || length == 0.0 {
+                return None;
+            }
+            let distance = (dy * (x - centre[0]) - dx * (y - centre[1])) / length;
+            let direction = distance.signum();
+            normals[i] = [direction * dy / length, -direction * dx / length];
+            inset = inset.min(distance.abs());
+        }
+        if inset == 0.0 {
+            return None;
+        }
+        let mut joins = [[0.0; 2]; 4];
+        for i in 0..len {
+            let [x, y] = normals[(i + len - 1) % len];
+            let [u, v] = normals[i];
+            let miter = (1.0 + x * u + y * v).max(0.25);
+            joins[i] = [(x + u) / miter, (y + v) / miter];
+        }
+        Some(Self {
+            len,
+            points,
+            joins,
+            inset,
+        })
+    }
+
+    fn vertex(&self, i: usize, (offset, color): (f32, Color)) -> ([f32; 2], Color) {
+        let [x, y] = self.points[i];
+        let [dx, dy] = self.joins[i];
+        let offset = offset.max(-self.inset);
+        ([x + dx * offset, y + dy * offset], color)
     }
 }
 
@@ -398,6 +568,31 @@ mod tests {
         small.run(&page(&every, 400.0), (1920, 1080));
         assert_eq!(small.atlas.size(), 2048, "device limit");
         assert!(small.dropped > 0);
+    }
+
+    #[test]
+    fn rounds_sit_on_whole_pixels_and_share_one_mask_per_size() {
+        let mut s = Scene::new(1.5);
+        for x in [10.0, 40.3] {
+            s.round(Round {
+                rect: Rect::new(x, 10.0, 20.0, 12.0),
+                radius: 3.0,
+                color: Color::WHITE,
+                stroke: Some(1.0),
+            });
+        }
+        s.round(Round {
+            rect: Rect::new(10.0, 40.0, 12.0, 12.0),
+            radius: 6.0,
+            color: Color::WHITE,
+            stroke: None,
+        });
+        let mut p = Prepare::new(4096);
+        p.run(&s, (200, 200));
+        assert_eq!(p.verts.len(), 18);
+        assert_eq!(p.atlas.uploads.len(), 2);
+        let x0 = (p.verts[0].pos[0] + 1.0) * 100.0;
+        assert!((x0 - x0.round()).abs() < 1e-3, "{x0}");
     }
 
     #[test]

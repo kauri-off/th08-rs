@@ -1,5 +1,20 @@
 //! Platform side of `host::Host`: save storage, clocks, keyboard / joystick input and the tools' scripted host.
 
+// A desktop window this many times 640×480 (in OS points) shows the UI at the OS scale; bigger windows grow it.
+const DESKTOP_FIT: f32 = 1.75;
+const DESKTOP_MAX_GROW: f32 = 1.5;
+
+// Window px per point for a `sw`×`sh` px area. Touch screens: the display density (dp) or the 640×480 fit when
+// bigger. Desktop: the OS scale, growing with the window up to 1.5×, shrinking only for windows under 640×480 pt.
+pub(crate) fn ui_scale(sw: f32, sh: f32, density: f32, touch: bool) -> f32 {
+    let fit = (sw / 640.0).min(sh / 480.0);
+    if touch {
+        return fit.max(0.5).max(density);
+    }
+    let grow = (fit / (DESKTOP_FIT * density)).clamp(1.0, DESKTOP_MAX_GROW);
+    (density * grow).min(fit).max(0.5)
+}
+
 pub mod back;
 pub mod framerate;
 pub mod gamepad;
@@ -535,6 +550,19 @@ pub fn tool_host(ctx: &mut th08_core::game::Ctx) -> &mut ToolHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale() {
+        assert_eq!(ui_scale(1120.0, 840.0, 1.0, false), 1.0);
+        assert!((ui_scale(1280.0, 960.0, 1.0, false) - 2.0 / 1.75).abs() < 1e-4);
+        assert!((ui_scale(2000.0, 1200.0, 1.0, false) - 2.5 / 1.75).abs() < 1e-4);
+        assert_eq!(ui_scale(3840.0, 2160.0, 1.0, false), 1.5);
+        assert!((ui_scale(3840.0, 2160.0, 2.0, false) - 2.0 * 4.5 / 3.5).abs() < 1e-4);
+        assert_eq!(ui_scale(640.0, 480.0, 1.0, false), 1.0);
+        assert_eq!(ui_scale(400.0, 300.0, 1.0, false), 0.625);
+        assert_eq!(ui_scale(2400.0, 1080.0, 2.625, true), 2.625);
+        assert_eq!(ui_scale(2560.0, 1600.0, 2.0, true), 1600.0 / 480.0);
+    }
 
     // Virtual time: 1000/60 ms per logic frame from where real time stood; back to real time without a jump back.
     #[test]

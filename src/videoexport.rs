@@ -203,7 +203,7 @@ fn run(
     }
     if o.inputs.is_some() {
         let lang = crate::i18n::resolve(s.language);
-        g.hud = Some(Box::new(TransportOverlay::new(lang, s.font.clone(), false)));
+        g.hud = Some(Box::new(TransportOverlay::new(lang)));
     }
     let mut renderer: Box<dyn th08_core::drawlist::Renderer> = Box::new(g);
     let overlay = s.mount_pack(renderer.as_mut());
@@ -287,7 +287,6 @@ fn run(
                 .as_mut()
                 .and_then(|h| h.as_any_mut().downcast_mut::<TransportOverlay>())
             {
-                h.safe = [0.0, 0.0, size.0 as f32, size.1 as f32];
                 h.view.inputs = o.inputs.map(|corner| InputView {
                     word,
                     corner,
