@@ -1302,6 +1302,42 @@ fn compact_touch_confirm(r: &mut Rig, it: Item) {
 }
 
 #[test]
+fn compact_confirmation_keeps_the_replay_warning_with_full_size_buttons() {
+    use crate::i18n;
+    for (ask, key) in [(Ask::Retry, "retry_note"), (Ask::Quit, "quit_note")] {
+        let mut r = compact_card(
+            true,
+            false,
+            SafeArea {
+                top: 8,
+                bottom: 8,
+                ..CUTOUT
+            },
+        );
+        assert!(r.model.back());
+        r.model.open_ask(ask);
+        let scene = r.card_frame(0.0);
+        check_compact_hits(&r, &scene);
+        let warning: String = scene
+            .cmds
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Cmd::Text(text) if text.color == NOTE => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(warning, i18n::ui(r.model.store.lang(), key));
+        let [keep, accept] = scene.hits.as_slice() else {
+            panic!("expected two confirmation buttons");
+        };
+        assert_eq!((keep.tag, accept.tag), (KEEP, ACCEPT));
+        assert_eq!(keep.rect.y, accept.rect.y);
+        assert!(!r.model.yes());
+    }
+}
+
+#[test]
 fn compact_pause_card_reveals_key_and_pad_focus_with_safe_confirm_default() {
     use winit::keyboard::KeyCode;
     for pad in [false, true] {

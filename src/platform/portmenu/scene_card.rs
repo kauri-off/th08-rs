@@ -890,30 +890,32 @@ impl<'a, 'b> Card<'a, 'b> {
             s.rect(safe, PANEL);
             let tap = self.ty.tap;
             let line = self.measure.line(Face::Serif, self.ty.row).height;
-            let side_by_side =
-                safe.h < 2.0 * tap + line + 8.0 && (safe.w >= 2.0 * tap || safe.h < 2.0 * tap);
-            let (columns, rows) = if side_by_side { (2.0, 1.0) } else { (1.0, 2.0) };
-            let heading_min = (safe.h - rows * tap).clamp(0.0, line + 12.0);
-            let h = tap.max(self.ty.row_h).min((safe.h - heading_min) / rows);
-            let w = safe.w / columns;
-            let top = safe.y + safe.h - h * rows;
-            let pad = 12.0f32.min(w * 0.1);
-            let heading = Rect::new(safe.x + pad, safe.y, safe.w - pad * 2.0, top - safe.y);
+            let pad = 12.0f32.min(safe.w * 0.05);
+            let heading_w = safe.w - 2.0 * pad;
             let q = Lines::new(
                 self.measure,
                 self.words.ui(question),
                 Face::Serif,
                 self.ty.row,
-                heading.w,
+                heading_w,
             );
             let n = Lines::new(
                 self.measure,
                 self.words.ui(note),
                 Face::Sans,
                 self.ty.help,
-                heading.w,
+                heading_w,
             );
-            if q.height() + n.height() + 16.0 <= heading.h {
+            let copy_h = q.height() + n.height() + 16.0;
+            let side_by_side =
+                safe.h < 2.0 * tap || (safe.w >= 2.0 * tap && safe.h < 2.0 * tap + copy_h);
+            let (columns, rows) = if side_by_side { (2.0, 1.0) } else { (1.0, 2.0) };
+            let heading_min = (safe.h - rows * tap).clamp(0.0, copy_h);
+            let h = tap.max(self.ty.row_h).min((safe.h - heading_min) / rows);
+            let w = safe.w / columns;
+            let top = safe.y + safe.h - h * rows;
+            let heading = Rect::new(safe.x + pad, safe.y, heading_w, top - safe.y);
+            if copy_h <= heading.h {
                 let y = heading.y + (heading.h - q.height() - n.height() - 4.0) * 0.5;
                 let ny = y + q.height() + 4.0;
                 q.draw(s, heading.x, y, QUESTION, 1.0, true);
