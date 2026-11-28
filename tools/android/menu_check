@@ -141,7 +141,17 @@ if [[ ${SCENE_SCROLL:-} == 1 ]]; then
   } | tee "$D/offsets.txt"
   awk -v viewport="viewport=$viewport" -f tools/android/scene_scroll_trace.awk "$D/offsets.txt" ||
     { echo 'FAIL: expected zero, drag, coast and settled offsets'; exit 1; }
-  expect_input 'settings>card ui=scene' keyboard keyevent KEYCODE_X || exit 1
+  card_start=$(wc -l < "$log")
+  expect_input 'settings>card ui=scene' keyevent KEYCODE_BACK || exit 1
+  at=$(tail -n "+$((card_start+1))" "$log" | sed -nE 's/.*scene target: settings ([0-9]+ [0-9]+)$/\1/p' | tail -n 1)
+  read -r sx sy <<< "$at"
+  if [[ -z $sx || -z $sy ]] || (( sx >= 720 || sy >= 480 )); then
+    echo "FAIL: returned compact card has no on-screen Settings target (at: ${at:-missing})"
+    shot fail_compact_card
+    exit 1
+  fi
+  expect_input 'card>settings ui=scene' touchscreen tap "$sx" "$sy" || exit 1
+  expect_input 'settings>card ui=scene' keyevent KEYCODE_BACK || exit 1
   grep -Ei 'panicked|fatal exception|fatal signal|ANR in' "$log" && exit 1
   echo "Scene Settings emulator drag PASS ($D/offsets.txt)"
   exit 0
