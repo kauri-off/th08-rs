@@ -47,6 +47,9 @@ expect_input() {
   echo "FAIL $config: no frame for '$pat' after input $*"; fail=1; shot "fail_${config}_${pat//[^a-z]/_}"; return 1
 }
 expect_tap() { expect_input "$3" tap "$1" "$2"; }
+picture_idle() {
+  sed -nE 's/.*scene settings: (tab=2 offset=0\.00 phase=idle viewport=[0-9]+,[0-9]+,[0-9]+,[0-9]+).*/\1/p' | tail -n 1
+}
 configs=(egui slint scene scene_slint)
 if [[ ${SCENE_SCROLL:-} == 1 ]]; then
   configs=(scene_slint)
@@ -75,20 +78,32 @@ for config in "${configs[@]}"; do
     expect_input 'card>settings ui=scene' keyboard keyevent KEYCODE_ENTER || exit 1
     expect_input 'tab ui=scene' keyboard keyevent KEYCODE_E || exit 1
     expect_input 'tab ui=scene' keyboard keyevent KEYCODE_E || exit 1
+    resize_start=$(wc -l < "$log")
+    old_idle=$(head -n "$resize_start" "$log" | picture_idle)
+    [[ -n $old_idle ]] || { echo 'FAIL: no Picture viewport before resize'; exit 1; }
     $A shell wm size 720x1920 || exit 1
-    sleep 3
-    read -r x y w h < <(sed -nE 's/.*scene settings: tab=2 offset=0.00 phase=idle viewport=([0-9]+),([0-9]+),([0-9]+),([0-9]+).*/\1 \2 \3 \4/p' "$log" | tail -1)
-    [[ -n ${h:-} ]] || { echo 'FAIL: no Scene Picture viewport'; exit 1; }
+    for i in {1..40}; do
+      resized_idle=$(tail -n "+$((resize_start+1))" "$log" | picture_idle)
+      [[ -n $resized_idle && $resized_idle != "$old_idle" ]] && break
+      sleep 0.25
+    done
+    [[ -n $resized_idle && $resized_idle != "$old_idle" ]] || { echo 'FAIL: no new Picture viewport after resize'; exit 1; }
+    viewport=${resized_idle##*viewport=}
+    IFS=, read -r x y w h <<< "$viewport"
+    swipe_start=$(wc -l < "$log")
     $A shell input touchscreen swipe "$((x+w/5))" "$((y+h/2))" "$((x+w/5))" "$((y+h/2-90))" 230 || exit 1
     sleep 3
-    sed -n 's/.*scene settings: tab=2 /tab=2 /p' "$log" | tee "$D/offsets.txt"
-    awk '
-      {
+    {
+      printf '%s\n' "$resized_idle"
+      tail -n "+$((swipe_start+1))" "$log" | sed -n 's/.*scene settings: tab=2 /tab=2 /p'
+    } | tee "$D/offsets.txt"
+    awk -v viewport="viewport=$viewport" '
+      $1 == "tab=2" && $4 == viewport {
         split($2, a, "="); offset = a[2] + 0
         if ($3 == "phase=idle" && offset == 0) before = 1
         if (before && $3 == "phase=drag" && offset > 0) drag = offset
         if (drag && $3 == "phase=coast" && offset > drag) coast = offset
-        if (coast && $3 == "phase=idle" && offset > 0) settled = 1
+        if (coast && $3 == "phase=idle" && offset >= coast) settled = 1
       }
       END { exit !settled }
     ' "$D/offsets.txt" || { echo 'FAIL: expected zero, drag, coast and settled offsets'; exit 1; }
