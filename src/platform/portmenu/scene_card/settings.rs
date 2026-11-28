@@ -203,8 +203,10 @@ impl SettingsLayout {
                 (back, tabs, end, None)
             } else {
                 let head_h = ty.tap.min(h);
-                let back_w = ty.tap.min(text.w);
-                let band = Rect::new(text.x, top, text.w - back_w, head_h);
+                let inset = pad.min(5.0).min(((w - 3.0 * ty.tap) * 0.5).max(0.0));
+                let head_w = w - 2.0 * inset;
+                let back_w = ty.tap.min(head_w);
+                let band = Rect::new(x + inset, top, head_w - back_w, head_h);
                 let back = Rect::new(band.x + band.w, top, back_w, head_h);
                 let stepped = labels.get(model.tab()).map(|&label| SteppedTabs {
                     band,

@@ -792,6 +792,39 @@ fn settings_public_margin_reserves_space_for_rows() {
 }
 
 #[test]
+fn settings_stepped_tabs_use_available_width_with_asymmetric_insets() {
+    let size = (720, 480);
+    for (left, right) in [(63, 112), (62, 113), (112, 63)] {
+        let insets = SafeArea {
+            left,
+            right,
+            ..SafeArea::default()
+        };
+        for lang in ["en", "ru", "ja"] {
+            let mut r = settings_fixture_with_margin(lang, size, true, "16", insets);
+            let scene = r.settings_frame(0.0);
+            let case = format!("{size:?}, {insets:?}, {lang}");
+            check_settings_hits(&r, &scene, &case);
+            let mut tabs = scene
+                .hits
+                .iter()
+                .filter(|hit| settings::tab_index(hit.tag).is_some());
+            let prev = tabs
+                .next()
+                .unwrap_or_else(|| panic!("{case}, missing Prev"));
+            let next = tabs
+                .next()
+                .unwrap_or_else(|| panic!("{case}, missing Next"));
+            assert!(tabs.next().is_none(), "{case}");
+            assert!(!overlap(prev.rect, next.rect), "{case}");
+            let before = r.model.tab();
+            r.tap(next.tag);
+            assert_eq!(r.model.tab(), (before + 1) % r.model.tabs().len(), "{case}");
+        }
+    }
+}
+
+#[test]
 fn settings_extreme_insets_keep_hits_safe() {
     for size in [(720, 340), (720, 200), (300, 480), (80, 80)] {
         let mut r = settings_fixture_with_margin("en", size, true, "16", SafeArea::default());
