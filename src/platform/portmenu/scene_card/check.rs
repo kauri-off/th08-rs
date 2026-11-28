@@ -69,6 +69,8 @@ impl Rig {
             rig.model
                 .apply(Input::Geometry(rig.settings_layout().geometry));
             rig.model.apply(Input::Settle);
+        } else if let Some(geometry) = rig.card_layout().geometry().cloned() {
+            rig.model.apply(Input::Geometry(geometry));
         }
         rig
     }
@@ -87,20 +89,43 @@ impl Rig {
         }
     }
 
-    pub fn scene(&self) -> Scene {
-        let metrics = Metrics {
+    fn metrics(&self) -> Metrics<'_> {
+        Metrics {
             lay: self.lay,
             size: self.size,
             safe: self.safe,
             state: self.state(),
             pressed: self.pointer.pressed(),
-        };
-        if self.model.page() == super::super::Page::Settings {
+        }
+    }
+
+    fn card_layout(&self) -> CardLayout {
+        CardLayout::new(&self.model, &self.metrics(), &self.shaper)
+    }
+
+    pub fn scene(&self) -> Scene {
+        let metrics = self.metrics();
+        if self.model.page() == Page::Settings {
             self.settings_layout()
                 .scene(&self.model, &metrics, &self.shaper)
         } else {
-            layout(&self.model, &metrics, &self.shaper)
+            self.card_layout()
+                .scene(&self.model, &metrics, &self.shaper)
         }
+    }
+
+    #[cfg(test)]
+    fn card_frame(&mut self, dt: f32) -> Scene {
+        let card = self.card_layout();
+        if self.model.ask().is_none() {
+            self.model.apply(Input::Geometry(
+                card.geometry().cloned().unwrap_or_default(),
+            ));
+            self.model.apply(Input::Frame { dt });
+            self.model.apply(Input::Settle);
+        }
+        self.model.set_moved(false);
+        card.scene(&self.model, &self.metrics(), &self.shaper)
     }
 
     #[cfg(test)]
@@ -148,7 +173,7 @@ impl Rig {
     }
 
     fn check_text(&self, scene: &Scene, safe: Rect, note: &mut impl FnMut(Kind, String, Rect)) {
-        let list = scene.hits.iter().find(|hit| hit.tag == settings::LIST);
+        let list = pointer::list_region(scene);
         let mut text_bounds = Vec::new();
         let mut clips = vec![safe];
         for cmd in &scene.cmds {
@@ -207,7 +232,8 @@ impl Rig {
         let g = Geometry::new(&metrics);
         let column = self.lay.shape == Shape::Column;
         let settings = self.model.page() == Page::Settings;
-        let safe = if settings {
+        let compact = !settings && scene.cmds.iter().any(|cmd| matches!(cmd, Cmd::PushClip(_)));
+        let safe = if settings || compact {
             let [x, y, w, h] = self
                 .safe
                 .rect(self.size.0, self.size.1)
@@ -235,12 +261,10 @@ impl Rig {
         };
         for hit in &scene.hits {
             let r = hit.rect;
-            if settings
-                && matches!(
-                    hit.tag,
-                    settings::LIST | settings::PAGE_UP | settings::PAGE_DOWN
-                )
-            {
+            if matches!(
+                hit.tag,
+                CARD_LIST | settings::LIST | settings::PAGE_UP | settings::PAGE_DOWN
+            ) {
                 if !inside(r, safe) {
                     note(
                         Kind::Unreachable,
@@ -281,6 +305,8 @@ impl Rig {
             vec![settings::LIST, settings::BACK]
         } else if self.asking() {
             vec![KEEP, ACCEPT]
+        } else if compact {
+            vec![CARD_LIST]
         } else {
             self.model
                 .items()

@@ -1101,3 +1101,280 @@ fn settings_cut_row_has_no_ink_or_targets_but_still_scrolls() {
     assert!(r.model.scroll() > offset);
     assert_eq!(r.model.live_values(), before);
 }
+
+#[test]
+fn compact_pause_card_returns_from_settings_inside_the_safe_area() {
+    let safe = SafeArea {
+        left: 48,
+        top: 48,
+        right: 48,
+        bottom: 48,
+    };
+    let shot = Shot {
+        touch: true,
+        density: 3.0,
+        quit: true,
+        speed: Some((1, 1)),
+        settings: Some(0),
+        ..Shot::default()
+    };
+    let mut rig = Rig::new(&Settings::default(), (720, 480), safe, &shot);
+    rig.tap(settings::BACK);
+    assert_eq!(rig.model.page(), Page::Card);
+    let scene = rig.card_frame(0.0);
+    let [x, y, w, h] = safe.rect(720, 480).map(|v| v / scene.scale);
+    let bounds = Rect::new(x, y, w, h);
+    assert!(scene.hits.iter().all(|hit| inside(hit.rect, bounds)));
+    assert!(
+        scene
+            .hits
+            .iter()
+            .any(|hit| hit.tag == tag(Item::Settings, ROW))
+    );
+}
+
+fn compact_card(overlay: bool, speed: bool, insets: SafeArea) -> Rig {
+    let mut r = settings_fixture_with_margin("en", (720, 480), overlay, "16", insets, 3.0);
+    r.shot.quit = true;
+    r.shot.speed = speed.then_some((1, 1));
+    r.model.set_context(r.state().context(&r.lay));
+    r
+}
+
+const CUTOUT: SafeArea = SafeArea {
+    left: 72,
+    top: 18,
+    right: 12,
+    bottom: 24,
+};
+
+fn check_compact_hits(r: &Rig, scene: &Scene) {
+    let (w, h) = r.size;
+    let [x, y, w, h] = r.safe.rect(w, h).map(|v| v / scene.scale);
+    let bounds = Rect::new(x, y, w, h);
+    assert!(matches!(scene.cmds.first(), Some(Cmd::PushClip(clip)) if *clip == bounds));
+    assert!(matches!(scene.cmds.last(), Some(Cmd::PopClip)));
+    assert!(scene.hit_at(x - 1.0, y + h / 2.0).is_none());
+    assert!(scene.hit_at(x + w / 2.0, y + h + 1.0).is_none());
+    for hit in &scene.hits {
+        assert!(inside(hit.rect, bounds), "{hit:?} outside {bounds:?}");
+        if hit.tag != CARD_LIST {
+            assert!(hit.rect.h * scene.scale >= 143.98, "{hit:?}");
+            if hit.tag >= KEEP || !matches!(hit.tag & 255, ROW | TRACK_TAG) {
+                assert!(hit.rect.w * scene.scale >= 143.98, "{hit:?}");
+            }
+        }
+    }
+}
+
+fn held_swipe(r: &mut Rig, scene: &Scene, at: PhysicalPosition<f64>, dy: f64) -> Vec<Effect> {
+    use std::time::Duration;
+    let now = web_time::Instant::now();
+    let to = PhysicalPosition::new(at.x, at.y + dy);
+    [
+        (0, TouchPhase::Started, at),
+        (16, TouchPhase::Moved, to),
+        (140, TouchPhase::Ended, to),
+    ]
+    .into_iter()
+    .flat_map(|(ms, phase, p)| {
+        r.pointer.event_at(
+            &touch(phase, p),
+            Some(scene),
+            &mut r.model,
+            now + Duration::from_millis(ms),
+        )
+    })
+    .collect()
+}
+
+fn touch_reveal_item(r: &mut Rig, it: Item, dy: f64) -> Scene {
+    for _ in 0..r.model.items().len() {
+        let scene = r.card_frame(0.0);
+        check_compact_hits(r, &scene);
+        if scene.hits.iter().any(|h| h.tag == tag(it, ROW)) {
+            return scene;
+        }
+        let at = center(&scene, CARD_LIST);
+        assert!(held_swipe(r, &scene, at, dy).is_empty());
+    }
+    panic!("touch scrolling did not reveal {it:?}");
+}
+
+#[test]
+fn compact_pause_card_touch_scrolls_to_every_action_and_control() {
+    for overlay in [false, true] {
+        for speed in [false, true] {
+            for insets in [
+                SafeArea::default(),
+                CUTOUT,
+                SafeArea {
+                    bottom: 108,
+                    ..CUTOUT
+                },
+            ] {
+                let mut r = compact_card(overlay, speed, insets);
+                r.tap(settings::BACK);
+                let scene = r.card_frame(0.0);
+                check_compact_hits(&r, &scene);
+                r.tap_item(Item::Settings);
+                assert_eq!(r.model.page(), Page::Settings);
+                r.tap(settings::BACK);
+                assert_eq!(r.model.page(), Page::Card);
+                touch_reveal_item(&mut r, Item::Resume, 148.0);
+
+                let items = r.model.items();
+                assert_eq!(items.contains(&Item::TouchLayout), overlay);
+                assert_eq!(items.contains(&Item::Speed), speed);
+                for it in items {
+                    let scene = touch_reveal_item(&mut r, it, -148.0);
+                    match it {
+                        Item::Hitboxes | Item::Speed => {
+                            let pick = tag(it, PICK + 1);
+                            let control = if scene.hits.iter().any(|h| h.tag == pick) {
+                                pick
+                            } else {
+                                tag(it, MORE)
+                            };
+                            let expected = if it == Item::Hitboxes {
+                                Effect::Hitboxes(crate::platform::hitbox::Hitboxes::Player)
+                            } else {
+                                Effect::Speed((3, 4))
+                            };
+                            assert!(r.tap(control).contains(&expected));
+                        }
+                        Item::Volume => {
+                            let before = r.model.store.value_text(VOLUME);
+                            let track = center(&scene, tag(it, TRACK_TAG));
+                            assert!(held_swipe(&mut r, &scene, track, -40.0).is_empty());
+                            assert_eq!(r.model.store.value_text(VOLUME), before);
+                            let scene = r.card_frame(0.0);
+                            let track = center(&scene, tag(it, TRACK_TAG));
+                            gesture(&mut r, &scene, track, -24.0, 0.0);
+                            assert_ne!(r.model.store.value_text(VOLUME), before);
+                        }
+                        Item::Retry | Item::Quit => compact_touch_confirm(&mut r, it),
+                        Item::Settings => {
+                            r.tap_item(it);
+                            assert_eq!(r.model.page(), Page::Settings);
+                            r.tap(settings::BACK);
+                            assert_eq!(r.model.item(), Item::Settings);
+                        }
+                        Item::Resume | Item::Screenshot | Item::TouchLayout => {
+                            let expected = match it {
+                                Item::Resume => Effect::Resume,
+                                Item::Screenshot => Effect::Screenshot,
+                                _ => Effect::EditLayout,
+                            };
+                            assert_eq!(r.tap_item(it), [expected]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn compact_touch_confirm(r: &mut Rig, it: Item) {
+    let (ask, effect) = if it == Item::Retry {
+        (Ask::Retry, Effect::Retry)
+    } else {
+        (Ask::Quit, Effect::Quit)
+    };
+    for accept in [false, true] {
+        assert!(r.tap_item(it).is_empty());
+        assert_eq!((r.model.ask(), r.model.yes()), (Some(ask), false));
+        let scene = r.card_frame(0.0);
+        check_compact_hits(r, &scene);
+        assert_eq!(
+            scene.hits.iter().map(|h| h.tag).collect::<Vec<_>>(),
+            [KEEP, ACCEPT]
+        );
+        let effects = r.tap_answer(accept);
+        if accept {
+            assert_eq!(effects, [effect]);
+        } else {
+            assert!(effects.is_empty());
+            assert_eq!(r.model.item(), it);
+        }
+        assert!(!r.asking());
+    }
+}
+
+#[test]
+fn compact_pause_card_reveals_key_and_pad_focus_with_safe_confirm_default() {
+    use winit::keyboard::KeyCode;
+    for pad in [false, true] {
+        let (down, up, activate, back) = if pad {
+            (
+                Nav::of_button(13),
+                Nav::of_button(12),
+                Nav::of_button(0),
+                Nav::of_button(1),
+            )
+        } else {
+            let key = |code| Nav::of_key(code, false);
+            (
+                key(KeyCode::ArrowDown),
+                key(KeyCode::ArrowUp),
+                key(KeyCode::Enter),
+                key(KeyCode::KeyX),
+            )
+        };
+        let (down, up, activate, back) = (
+            Input::Nav(down.unwrap()),
+            Input::Nav(up.unwrap()),
+            Input::Nav(activate.unwrap()),
+            Input::Nav(back.unwrap()),
+        );
+        let mut r = compact_card(true, true, CUTOUT);
+        r.tap(settings::BACK);
+        let initial = r.model.item();
+        r.model.apply(up.clone());
+        assert_eq!(r.model.item(), initial);
+        let items = r.model.items();
+        for _ in &items {
+            r.model.apply(up.clone());
+        }
+        for it in items {
+            let scene = r.card_frame(0.0);
+            check_compact_hits(&r, &scene);
+            assert_eq!(r.model.item(), it);
+            let row = scene
+                .hits
+                .iter()
+                .find(|h| h.tag == tag(it, ROW))
+                .unwrap()
+                .rect;
+            assert!(scene.cmds.iter().any(|cmd| matches!(cmd,
+                Cmd::Rect { rect, color: ACCENT } if rect.w == 4.0 && inside(*rect, row)
+            )));
+            if it == Item::Settings {
+                r.model.apply(activate.clone());
+                assert_eq!(r.model.page(), Page::Settings);
+                r.settings_frame(0.0);
+                r.model.apply(back.clone());
+                assert_eq!(r.model.item(), it);
+                assert!(r.card_frame(0.0).hits.iter().any(|h| h.tag == tag(it, ROW)));
+            }
+            if it.danger() {
+                r.model.apply(activate.clone());
+                check_compact_hits(&r, &r.scene());
+                assert!(r.asking() && !r.model.yes());
+                assert!(r.model.apply(activate.clone()).is_empty());
+                assert!(!r.asking());
+                r.model.apply(activate.clone());
+                r.model.apply(down.clone());
+                assert_eq!(
+                    r.model.apply(activate.clone()),
+                    [if it == Item::Retry {
+                        Effect::Retry
+                    } else {
+                        Effect::Quit
+                    }]
+                );
+            }
+            r.model.apply(down.clone());
+        }
+    }
+}

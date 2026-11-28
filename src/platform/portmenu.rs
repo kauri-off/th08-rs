@@ -674,9 +674,35 @@ impl PortMenu {
         let settings = (self.menu.page() == Page::Settings).then(|| {
             scene_card::settings::SettingsLayout::new(&self.menu, lay, safe, size, measure)
         });
-        if let Some(page) = &settings {
+        let card_layout = if settings.is_none() {
+            let metrics = scene_card::Metrics {
+                lay,
+                safe,
+                size,
+                state: self.menu_state(gfx),
+                pressed: self.scene.pointer.pressed(),
+            };
+            let measure = gfx.scene_renderer().expect("Scene renderer").measure();
+            Some(scene_card::CardLayout::new(&self.menu, &metrics, measure))
+        } else {
+            None
+        };
+        let geometry = if let Some(page) = &settings {
+            Some(page.geometry.clone())
+        } else if self.menu.ask().is_none() {
+            Some(
+                card_layout
+                    .as_ref()
+                    .and_then(scene_card::CardLayout::geometry)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
+        if let Some(geometry) = geometry {
             let card = &mut self.scene;
-            self.menu.apply(Input::Geometry(page.geometry.clone()));
+            self.menu.apply(Input::Geometry(geometry));
             if self.menu.animating() {
                 let now = web_time::Instant::now();
                 let dt = card
@@ -703,7 +729,9 @@ impl PortMenu {
         let scene = if let Some(page) = settings {
             page.scene(&self.menu, &metrics, measure)
         } else {
-            scene_card::layout(&self.menu, &metrics, measure)
+            card_layout
+                .expect("pause card")
+                .scene(&self.menu, &metrics, measure)
         };
         gfx.safe = lay.picture;
         let shown = gfx.present_scene(&scene);
@@ -718,7 +746,7 @@ impl PortMenu {
             card.shown_blit = Some(gfx.blit_options);
             #[cfg(all(target_os = "android", debug_assertions))]
             card.trace_present(&self.menu, &scene);
-            if self.menu.page() == Page::Settings && !card.unfocused {
+            if scene_card::pointer::list_region(&scene).is_some() && !card.unfocused {
                 card.pointer.refresh_hover(&scene, &mut self.menu);
             }
             card.shown = Some(scene);

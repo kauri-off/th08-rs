@@ -109,7 +109,7 @@ pub enum Input {
     // A finger went down on the list.
     Press,
     Drag { dy: f32, dt: f32 },
-    Release,
+    Release { coast: bool },
     Disarm,
     Frame { dt: f32 },
     // Keeps the key-focused row in view and the scroll in range.
@@ -472,7 +472,7 @@ impl MenuModel {
             Input::Geometry(g) => {
                 if g != self.list {
                     self.list = g;
-                    self.settle(self.bar());
+                    self.settle(self.bar() || self.page == Page::Card);
                 }
             }
             Input::Wheel { dy } => self.scroll -= dy,
@@ -484,9 +484,9 @@ impl MenuModel {
                 self.scroll -= dy;
                 self.drag_speed = self.drag_speed * 0.7 + (-dy / dt) * 0.3;
             }
-            Input::Release => {
+            Input::Release { coast } => {
                 if std::mem::take(&mut self.dragging) {
-                    if self.drag_speed.abs() > FLING_MIN {
+                    if coast && self.drag_speed.abs() > FLING_MIN {
                         self.fling = self.drag_speed.clamp(-FLING_MAX, FLING_MAX);
                     } else {
                         self.scroll = self.nearest(self.scroll);
@@ -526,6 +526,8 @@ impl MenuModel {
         let handled = if self.page == Page::Settings {
             self.page = Page::Card;
             self.cancel_drag();
+            self.list = ListGeometry::default();
+            self.scroll = 0.0;
             self.item = Item::Settings;
             self.armed = false;
             true
@@ -579,7 +581,16 @@ impl MenuModel {
     }
 
     fn settle(&mut self, reveal: bool) {
-        if let (true, Cursor::Row(r)) = (reveal, self.cursor) {
+        let row = if reveal {
+            match (self.page, self.cursor, self.ask) {
+                (Page::Settings, Cursor::Row(r), _) => Some(r),
+                (Page::Card, _, None) => self.items().iter().position(|&item| item == self.item),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(r) = row {
             let tops = &self.list.tops;
             if r + 1 < tops.len() {
                 let (ft, fb) = (tops[r], tops[r + 1]);
@@ -1078,7 +1089,7 @@ mod tests {
         m.apply(Input::Press);
         m.apply(Input::Drag { dy: -30.0, dt: 0.1 });
         assert_eq!(m.scroll(), 30.0);
-        m.apply(Input::Release);
+        m.apply(Input::Release { coast: true });
         assert_eq!(m.scroll(), 0.0, "slow: rests on the nearest row");
         assert!(!m.animating());
         for _ in 0..8 {
@@ -1087,7 +1098,7 @@ mod tests {
                 dt: 1.0 / 60.0,
             });
         }
-        m.apply(Input::Release);
+        m.apply(Input::Release { coast: true });
         assert!(m.animating(), "fast: coasts");
         let from = m.scroll();
         m.apply(Input::Frame { dt: 1.0 / 60.0 });
@@ -1370,7 +1381,7 @@ mod tests {
                 m.apply(Input::Drag { dy: -40.0, dt });
             }
             m.take_frame();
-            m.apply(Input::Release);
+            m.apply(Input::Release { coast: true });
             assert!(m.animating());
             for _ in 0..3 {
                 assert!(m.take_frame(), "a coasting list asks with no input");
@@ -1391,7 +1402,7 @@ mod tests {
         });
         assert!(m.back());
         m.open_settings(0);
-        m.apply(Input::Release);
+        m.apply(Input::Release { coast: true });
         assert!(!m.animating());
     }
 
@@ -1404,7 +1415,7 @@ mod tests {
                 dt: 1.0 / 60.0,
             });
         }
-        m.apply(Input::Release);
+        m.apply(Input::Release { coast: true });
         assert!(m.animating());
         m.take_frame();
         assert!(m.back());

@@ -1,7 +1,7 @@
 //! Pointer gestures and hit dispatch for the in-game Scene menu.
 
-use super::{ACCEPT, KEEP, LESS, MORE, PICK, ROW, TRACK_TAG, settings, target};
-use crate::menu_model::{Effect, Hit, Input, MenuModel, Modality, Target};
+use super::{ACCEPT, CARD_LIST, KEEP, LESS, MORE, PICK, ROW, TRACK_TAG, settings, target};
+use crate::menu_model::{Effect, Hit, Input, MenuModel, Modality, Page, Target};
 use crate::settings_store::CtlOut;
 use th08_ui::scene::{Hit as Region, Scene};
 use web_time::Instant;
@@ -64,9 +64,7 @@ impl Pointer {
     pub(in crate::platform::portmenu) fn pressed(&self) -> Option<u32> {
         self.grab
             .as_ref()
-            .filter(|g| {
-                matches!(g.motion, Motion::Still | Motion::Track) && g.hit.tag != settings::LIST
-            })
+            .filter(|g| matches!(g.motion, Motion::Still | Motion::Track) && !is_list(g.hit.tag))
             .map(|g| g.hit.tag)
     }
 
@@ -213,19 +211,25 @@ impl Pointer {
         effects.extend(model.apply(Input::HoverEnd));
         match ev {
             Event::Down(_) => {
-                if model.page() == crate::menu_model::Page::Settings {
+                if model.page() == Page::Settings {
                     model.cancel_drag();
                     if hit.and_then(|h| settings::row_index(h.tag)) != Some(model.keys().len()) {
                         effects.extend(model.apply(Input::Disarm));
                     }
                 }
-                self.grab = hit.zip(at).map(|(hit, from)| Grab {
-                    hit,
-                    from,
-                    last_y: from[1],
-                    last_at: now,
-                    list: in_list(scene, from),
-                    motion: Motion::Still,
+                self.grab = hit.zip(at).map(|(hit, from)| {
+                    let list = in_list(scene, from);
+                    if list && model.page() == Page::Card {
+                        model.apply(Input::Press);
+                    }
+                    Grab {
+                        hit,
+                        from,
+                        last_y: from[1],
+                        last_at: now,
+                        list,
+                        motion: Motion::Still,
+                    }
                 });
             }
             Event::Move(_) | Event::Up(_) => {
@@ -261,11 +265,12 @@ impl Pointer {
                             g.last_at = now;
                         }
                         if was_up {
-                            if elapsed > 0.1 && dy == 0.0 {
-                                model.cancel_drag();
-                            } else {
-                                effects.extend(model.apply(Input::Release));
+                            let coast = elapsed <= 0.1 || dy != 0.0;
+                            if coast || model.page() == Page::Card {
+                                effects.extend(model.apply(Input::Release { coast }));
                                 effects.extend(model.apply(Input::Settle));
+                            } else {
+                                model.cancel_drag();
                             }
                         }
                     }
@@ -287,11 +292,16 @@ impl Pointer {
     }
 }
 
+fn is_list(tag: u32) -> bool {
+    matches!(tag, CARD_LIST | settings::LIST)
+}
+
+pub(in crate::platform::portmenu) fn list_region(scene: &Scene) -> Option<Region> {
+    scene.hits.iter().copied().find(|hit| is_list(hit.tag))
+}
+
 fn in_list(scene: &Scene, at: [f32; 2]) -> bool {
-    scene
-        .hits
-        .iter()
-        .any(|h| h.tag == settings::LIST && h.contains(at[0], at[1]))
+    list_region(scene).is_some_and(|hit| hit.contains(at[0], at[1]))
 }
 
 fn activation(hit: Region, m: &MenuModel, x: f32, scene: &Scene) -> Option<Input> {
