@@ -21,9 +21,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -68,12 +65,11 @@ private fun PageInput(active: Boolean, content: @Composable () -> Unit) {
     SideEffect { if (!active && hasFocus) focus.clearFocus(force = true) }
 
     val unavailable = if (active) Modifier else Modifier
-        .focusProperties { canFocus = false }
-        .onPreviewKeyEvent { it.key != Key.Back && it.key != Key.Escape }
         .clearAndSetSemantics { hideFromAccessibility() }
 
     Box(
         Modifier.fillMaxSize().then(unavailable)
+            .focusProperties { onEnter = { if (!active) cancelFocusChange() } }
             .onFocusChanged { hasFocus = it.hasFocus }
             .focusGroup()
             .pointerInput(active) {
