@@ -114,7 +114,9 @@ class Screen:
                 walk(c, n if n is not None else parent)
             if n is not None and not n.label:
                 n.label = next((x.label for x in self.nodes if x.parent is n and x.label), "")
-        walk(ET.fromstring(xml_text), None)
+        root = ET.fromstring(xml_text)
+        self.rotation = int(root.get("rotation", "-1"))
+        walk(root, None)
         self.package = self.nodes[0].a.get("package", "") if self.nodes else ""
 
     def find_all(self, *labels):
@@ -855,12 +857,17 @@ def walk_plain(ui, emu, c):
 
 
 def rotate(ui, emu, c, name, keep):
+    before = ui.dump().rotation
+    if before not in ((1, 3) if c["land"] else (0, 2)):
+        raise RuntimeError(f"{name}: unexpected starting rotation {before}")
     rotated = c | {"land": not c["land"]}
     emu.sh(f"wm user-rotation lock {int(rotated['land'])}")
     ensure_rotation(ui, emu, rotated)
     xmin, ui.xmin = ui.xmin, 0
     try:
         s = ui.dump()
+        if s.rotation not in ((1, 3) if rotated["land"] else (0, 2)):
+            raise RuntimeError(f"{name}: hierarchy did not rotate from {before}, got {s.rotation}")
         ui.shot(f"{name}_rotated", s)
         if s.find(keep) is None:
             ui.problem("state lost on rotation", f"{name}: '{keep}' gone")

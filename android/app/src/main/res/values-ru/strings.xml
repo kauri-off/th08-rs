@@ -172,6 +172,7 @@
   <string name="stats_col_failed">Провалы</string>
   <string name="stats_col_captured">Взято</string>
   <string name="stats_none_title">Забегов пока нет</string>
+  <string name="stats_score_error">Не удалось прочитать score.dat: %1$s</string>
   <string name="stats_unavailable">Статистику сейчас не прочитать</string>
   <string name="replays_damaged">Повреждён или не реплей</string>
   <string name="replays_sort_date">Новые</string>

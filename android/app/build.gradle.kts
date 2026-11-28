@@ -228,6 +228,8 @@ androidComponents {
     }
 }
 
+android.testOptions.unitTests.isIncludeAndroidResources = true
+
 dependencies {
     val bom = platform("androidx.compose:compose-bom:2025.08.00")
     implementation(bom)
@@ -239,5 +241,9 @@ dependencies {
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.2")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+    testImplementation(bom)
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.17")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
 }

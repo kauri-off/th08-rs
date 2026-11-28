@@ -65,6 +65,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -110,6 +111,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -318,6 +320,25 @@ private fun Screen(groups: List<Group>, rows: List<Setting>, data: GameData, act
     val canPlay = data.ok() && rows.all { it.ok() }
     if (canPlay) blocked = false
     val ctx = LocalContext.current
+    val saves = LocalSaves.current
+    val restoring = saves.restoring
+    val saveMessage = saveOutcomeText(saves.outcome)
+    LaunchedEffect(saves.outcome) {
+        if (saveMessage != null) android.widget.Toast.makeText(ctx, saveMessage, android.widget.Toast.LENGTH_LONG).show()
+    }
+    val inputs = LocalStatsInputs.current
+    val summary = rememberStats(StatsRequest(ctx.filesDir), inputs.files.log to inputs.saveCommit, data.ok() && !restoring)
+    val fullRequest = StatsRequest(ctx.filesDir, data, LocalLang.current)
+    val fullKey = Triple(fullRequest, inputs, rows.firstOrNull { it.e.key == "stats" }?.value)
+    var requestedStats by remember { mutableStateOf(fullKey.takeIf { dest == Dest.Stats && !restoring }) }
+    LaunchedEffect(dest, fullKey, restoring) {
+        if (dest == Dest.Stats && !restoring) requestedStats = fullKey
+    }
+    val stats = rememberStats(fullRequest, fullKey, !restoring && requestedStats == fullKey)
+    val statsState = rememberSaveableStateHolder()
+    val homeScroll = rememberScrollState()
+    val homeHeroScroll = rememberScrollState()
+    val homeSideScroll = rememberScrollState()
     var devOn by remember { mutableStateOf(ctx.getSharedPreferences(UI_PREFS, 0).getBoolean(DEV_KEY, false)) }
     val toggleDev = {
         devOn = !devOn
@@ -386,7 +407,8 @@ private fun Screen(groups: List<Group>, rows: List<Setting>, data: GameData, act
         ) { pad ->
             Box(Modifier.fillMaxSize().padding(pad)) {
                 when (dest) {
-                    Dest.Home -> HomeScreen(data, rows, canPlay, blocked, wide, act, play = { if (canPlay) act.play() else blocked = true },
+                    Dest.Home -> HomeScreen(data, rows, canPlay, blocked, wide, act, summary, homeScroll, homeHeroScroll, homeSideScroll,
+                        play = { if (canPlay) act.play() else blocked = true },
                         openStats = { select(Dest.Stats) }, openData = { openCat(DATA_CAT) },
                         openBad = { rows.firstOrNull { !it.ok() }?.let { r -> openCat(categoryOf(r, cats)) } })
                     Dest.Settings -> SettingsScreen(cats, cat, wide, data, act, showInfo, toggleDev, select = { cat = it }) { r ->
@@ -394,7 +416,7 @@ private fun Screen(groups: List<Group>, rows: List<Setting>, data: GameData, act
                         editorKey = r.e.key
                     }
                     Dest.Replays -> ReplaysScreen(rows, act)
-                    Dest.Stats -> StatsScreen(rows, wide)
+                    Dest.Stats -> statsState.SaveableStateProvider(Dest.Stats.name) { StatsScreen(rows, wide, stats) }
                 }
             }
         }
@@ -428,15 +450,8 @@ private fun ResetMenu(act: LauncherActions) {
 
 private class Summary(val best: Long, val frames: Long, val last: JSONObject?)
 
-// Best score, play time and last run from the statistics bridge; null while there is no run to show.
-private fun summaryOf(o: JSONObject): Summary? {
-    val st = o.getJSONObject("stats")
-    if (st.getInt("runs") == 0) return null
-    val pairs = st.getJSONArray("pairs")
-    val best = (0 until pairs.length()).maxOfOrNull { pairs.getJSONObject(it).getLong("best") } ?: 0L
-    val last = st.getJSONArray("last").let { if (it.length() > 0) it.getJSONObject(0) else null }
-    return Summary(best, st.getLong("frames"), last)
-}
+private fun summaryOf(o: JSONObject): Summary? =
+    if (o.getInt("runs") == 0) null else Summary(o.getLong("best"), o.getLong("frames"), o.optJSONObject("last"))
 
 @Composable
 private fun HomeScreen(
@@ -446,13 +461,16 @@ private fun HomeScreen(
     blocked: Boolean,
     wide: Boolean,
     act: LauncherActions,
+    stats: Result<JSONObject>?,
+    scroll: ScrollState,
+    heroScroll: ScrollState,
+    sideScroll: ScrollState,
     play: () -> Unit,
     openStats: () -> Unit,
     openData: () -> Unit,
     openBad: () -> Unit,
 ) {
-    val reply by rememberStats()
-    val summary = reply?.getOrNull()?.let(::summaryOf).takeIf { data.ok() }
+    val summary = stats?.getOrNull()?.let(::summaryOf).takeIf { data.ok() }
     val card = !data.ok() || LocalImport.current.busy
     val update = LocalUpdate.current.takeIf { it.shown }
     val error = LocalLastError.current
@@ -464,23 +482,27 @@ private fun HomeScreen(
         if (!card) DataLine(data, openData)
     }
     val hero: @Composable () -> Unit = { Hero(canPlay, blocked, data.ok(), wide, play, openBad) }
-    if (wide && (summary != null || card || update != null || error != null)) {
+    if (wide) {
         Row(Modifier.fillMaxSize().padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(32.dp)) {
-            HomePane(Modifier.weight(1f), hero)
-            HomePane(Modifier.weight(1f), side)
+            HomePane(Modifier.weight(1f), heroScroll, content = hero)
+            HomePane(Modifier.weight(1f), sideScroll, content = side)
         }
     } else {
-        HomePane(Modifier.fillMaxSize().padding(horizontal = 24.dp)) { hero(); side() }
+        HomePane(Modifier.fillMaxSize().padding(horizontal = 24.dp), scroll, Alignment.Top) { hero(); side() }
     }
 }
 
-// A column centred in its viewport that scrolls once its content is taller.
 @Composable
-private fun HomePane(modifier: Modifier, content: @Composable () -> Unit) {
+private fun HomePane(
+    modifier: Modifier,
+    scroll: ScrollState,
+    alignment: Alignment.Vertical = Alignment.CenterVertically,
+    content: @Composable () -> Unit,
+) {
     BoxWithConstraints(modifier) {
         Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+            Modifier.fillMaxWidth().verticalScroll(scroll).heightIn(min = maxHeight).padding(vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp, alignment),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) { content() }
     }
@@ -500,6 +522,7 @@ private fun Hero(canPlay: Boolean, blocked: Boolean, dataOk: Boolean, wide: Bool
     val label = str(R.string.play)
     Button(
         onClick = play,
+        enabled = !LocalSaves.current.restoring,
         modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth().heightIn(min = 64.dp).semantics { contentDescription = label },
         colors = if (canPlay) ButtonDefaults.buttonColors() else
             ButtonDefaults.buttonColors(containerColor = c.surfaceContainerHighest, contentColor = c.onSurface),
@@ -1094,12 +1117,21 @@ private fun TranslationsBlock(act: LauncherActions) {
     if (list) ServerDialog(st, act) { list = false }
 }
 
+@Composable
+private fun saveOutcomeText(outcome: SaveOutcome?): String? = when (outcome) {
+    is SaveOutcome.Exported -> plural(R.plurals.saves_exported, outcome.files)
+    is SaveOutcome.Imported ->
+        plural(if (outcome.backup != null) R.plurals.saves_imported_backup else R.plurals.saves_imported, outcome.files)
+    is SaveOutcome.Failed -> str(if (outcome.export) R.string.saves_export_failed else R.string.saves_import_failed, outcome.error)
+    null -> null
+}
+
 // Export / import of scores, replays and settings as one zip, through the system file picker.
 @Composable
 private fun SavesBlock(act: LauncherActions) {
     val st = LocalSaves.current
     var portCfg by rememberSaveable { mutableStateOf(false) }
-    val enabled = !st.busy && !st.gameRunning
+    val enabled = !st.busy && !st.restoring && !st.gameRunning
     Block {
         ShellRow(str(R.string.saves_export), str(R.string.saves_export_summary),
             modifier = Modifier.clickable(enabled = enabled) { act.saveExport() })
@@ -1111,19 +1143,9 @@ private fun SavesBlock(act: LauncherActions) {
         val msg = when {
             st.gameRunning -> str(R.string.saves_game_running)
             st.busy -> null
-            else -> when (val o = st.outcome) {
-                is SaveOutcome.Exported -> plural(R.plurals.saves_exported, o.files)
-                is SaveOutcome.Imported -> plural(if (o.backup != null) R.plurals.saves_imported_backup else R.plurals.saves_imported, o.files)
-                is SaveOutcome.Failed -> str(if (o.export) R.string.saves_export_failed else R.string.saves_import_failed, o.error)
-                null -> null
-            }
+            else -> saveOutcomeText(st.outcome)
         }
         if (st.busy) ShellRow(str(R.string.saves_working), null, below = { LinearProgressIndicator(Modifier.fillMaxWidth()) })
-        // The block sits below the fold: an export or import result also shows as a toast.
-        val ctx = LocalContext.current
-        LaunchedEffect(st.outcome) {
-            if (st.outcome != null && msg != null) android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show()
-        }
         if (msg != null) {
             Text(msg, style = MaterialTheme.typography.bodyMedium,
                 color = if (st.outcome is SaveOutcome.Failed || st.gameRunning) MaterialTheme.colorScheme.error

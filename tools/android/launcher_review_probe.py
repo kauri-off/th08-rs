@@ -63,10 +63,13 @@ def editor(ui, st, combo):
     ui.emu.sh("input keyevent KEYCODE_MOVE_END KEYCODE_DEL KEYCODE_DEL KEYCODE_DEL && input text 73")
     require(any(n.cls.endswith("EditText") and n.text == "73" for n in ui.dump().nodes), "Draft is 73 before rotation")
     require(ui.value("volume_master") is None, "The draft has not reached port.cfg")
+    require(ui.dump().rotation in (0, 2), "Draft starts in portrait")
     for land in (True, False):
         ui.emu.sh(f"wm user-rotation lock {int(land)}")
         ensure_rotation(ui, ui.emu, combo | {"land": land})
         s = ui.dump()
+        require(s.rotation in ((1, 3) if land else (0, 2)),
+                f"Launcher hierarchy rotated to {'landscape' if land else 'portrait'}")
         require(any(n.cls.endswith("EditText") and n.text == "73" for n in s.nodes),
                 f"Draft is 73 in {'landscape' if land else 'portrait'}")
     ui.shot("draft_after_rotation")

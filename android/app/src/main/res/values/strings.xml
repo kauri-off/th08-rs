@@ -176,6 +176,7 @@
   <string name="stats_col_failed">Failed</string>
   <string name="stats_col_captured">Captured</string>
   <string name="stats_none_title">No runs yet</string>
+  <string name="stats_score_error">score.dat cannot be read: %1$s</string>
   <string name="stats_unavailable">Statistics cannot be read right now</string>
   <string name="replays_damaged">Damaged or not a replay</string>
   <plurals name="changed_count">

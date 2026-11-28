@@ -36,12 +36,12 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.State
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -59,6 +59,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -77,8 +78,26 @@ object Stats {
     external fun call(request: String): String
 }
 
-// Counts launcher resumes, so screens re-read their files after a game.
-val LocalResumes = compositionLocalOf { 0 }
+internal data class FileStamp(val path: String, val size: Long, val modified: Long)
+
+internal fun fileStamp(file: File) = FileStamp(file.path, file.length(), file.lastModified())
+
+internal data class StatsFiles(val log: FileStamp? = null, val scores: FileStamp? = null) {
+    companion object {
+        fun read(dir: File) = StatsFiles(fileStamp(File(dir, "stats.jsonl")), fileStamp(File(dir, "score.dat")))
+    }
+}
+
+internal data class StatsInputs(
+    val files: StatsFiles = StatsFiles(),
+    val saveCommit: Int = 0,
+    val contentFiles: List<FileStamp> = emptyList(),
+    val contentRevision: Int = 0,
+    val packs: List<InstalledPack> = emptyList(),
+    val packRevision: Int = 0,
+)
+
+internal val LocalStatsInputs = compositionLocalOf { StatsInputs() }
 
 private const val SHOTS = 12
 
@@ -91,18 +110,55 @@ internal fun playTime(frames: Long): String {
 
 private fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 
+internal data class StatsRequest(val dir: File, val game: GameData? = null, val lang: String? = null)
+
+internal val LocalStatsLoader = staticCompositionLocalOf<(suspend (StatsRequest) -> Result<JSONObject>)?> { null }
+
 @Composable
-internal fun rememberStats(): State<Result<JSONObject>?> {
-    val dir = LocalContext.current.filesDir
-    val lang = LocalLang.current
-    return produceState<Result<JSONObject>?>(null, lang, LocalResumes.current) {
-        value = withContext(Dispatchers.Default) {
-            runCatching {
-                val req = JSONObject().put("dir", dir.path).put("game", File(dir, "game").path).put("lang", lang)
-                JSONObject(Stats.call(req.toString())).also { if (it.has("error")) error(it.getString("error")) }
+private fun nativeStatsLoader(): suspend (StatsRequest) -> Result<JSONObject> {
+    val assets = LocalContext.current.applicationContext.assets
+    return remember(assets) {
+        { request ->
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val req = JSONObject().put("dir", request.dir.path)
+                    if (request.game == null) {
+                        req.put("summary", true)
+                    } else {
+                        req.put("lang", request.lang)
+                        request.game.folder()?.let { req.put("game", it.path) }
+                    }
+                    val asset = if (request.game == GameData.Bundled) {
+                        val names = assets.list("").orEmpty()
+                        listOf("th08.pak", "th08.dat").firstOrNull { it in names }
+                    } else null
+                    val afd = asset?.let { runCatching { assets.openFd(it) }.getOrNull() }
+                    val reply = afd?.use {
+                        req.put("off", it.startOffset).put("len", it.length).put("pack", asset == "th08.pak")
+                        req.put("fd", it.parcelFileDescriptor.fd)
+                        Stats.call(req.toString())
+                    } ?: Stats.call(req.toString())
+                    JSONObject(reply).also { if (it.has("error")) error(it.getString("error")) }
+                }
             }
         }
     }
+}
+
+@Composable
+internal fun rememberStats(request: StatsRequest, revision: Any, enabled: Boolean): Result<JSONObject>? {
+    val load = LocalStatsLoader.current ?: nativeStatsLoader()
+    var result by remember { mutableStateOf<Result<JSONObject>?>(null) }
+    val key = Triple(request, revision, load)
+    var loaded by remember { mutableStateOf<Any?>(null) }
+    LaunchedEffect(key, enabled) {
+        if (!enabled || key == loaded) return@LaunchedEffect
+        val reply = load(request)
+        coroutineContext.ensureActive()
+        if (reply.isSuccess || result?.isSuccess != true) result = reply
+        loaded = key
+    }
+    return result
 }
 
 private enum class Tab(val label: Int) {
@@ -113,9 +169,7 @@ private enum class Tab(val label: Int) {
 }
 
 @Composable
-fun StatsScreen(rows: List<Setting>, wide: Boolean) {
-    val reply by rememberStats()
-    val r = reply
+fun StatsScreen(rows: List<Setting>, wide: Boolean, r: Result<JSONObject>?) {
     when {
         r == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
         r.isFailure -> Centered(str(R.string.stats_unavailable), null)
@@ -140,8 +194,10 @@ private fun Loaded(o: JSONObject, w: Words, wide: Boolean) {
     val st = o.getJSONObject("stats")
     val runs = st.getInt("runs")
     val sd = o.optJSONObject("scoredat")
+    val scoreError = o.optString("sd_error").takeIf { it.isNotEmpty() }?.let { str(R.string.stats_score_error, it) }
     if (runs == 0 && sd == null) {
-        Centered(str(R.string.stats_none_title), str(if (o.getBoolean("on")) R.string.stats_none else R.string.stats_off))
+        if (scoreError != null) Centered(str(R.string.stats_unavailable), scoreError)
+        else Centered(str(R.string.stats_none_title), str(if (o.getBoolean("on")) R.string.stats_none else R.string.stats_off))
         return
     }
     val tabs = Tab.entries.filter { (it == Tab.Overview) || (it == Tab.History && runs > 0) || (it != Tab.History && sd != null) }
@@ -166,6 +222,7 @@ private fun Loaded(o: JSONObject, w: Words, wide: Boolean) {
                     when (tab) {
                         Tab.Overview -> {
                             item("tiles") { Tiles(st, sd, runs, wide, !o.getBoolean("on")) }
+                            if (scoreError != null) item("score_error") { Note(scoreError) }
                             overview(o, st, w, !wide, stages, failed)
                         }
                         Tab.Scores -> sd?.let { scores(o, it, w) }

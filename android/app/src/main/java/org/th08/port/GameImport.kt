@@ -99,7 +99,11 @@ class GameImporter(private val act: ComponentActivity) {
 
     private fun request(op: String) = JSONObject().put("op", op).put("game", importDir(act).path)
 
-    fun poll() = call(request("status"))
+    fun pollState() = result(request("status"))
+
+    fun poll() {
+        state = pollState()
+    }
 
     fun cancel() = call(request("cancel"))
 

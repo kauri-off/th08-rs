@@ -2,6 +2,11 @@
 // with the picked document copied through a file in the app cache (Storage Access Framework, no permission).
 package org.th08.port
 
+import android.os.Handler
+import android.os.Looper
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import org.json.JSONObject
 
 object Saves {
@@ -27,6 +32,65 @@ data class SaveState(
     val gameRunning: Boolean = false,
     val busy: Boolean = false,
     val outcome: SaveOutcome? = null,
+    val restoring: Boolean = false,
+)
+
+internal class SaveTransfers(private val execute: (() -> Unit) -> Unit, private val publish: (() -> Unit) -> Unit) {
+    var state by mutableStateOf(SaveState())
+        private set
+    var commit by mutableStateOf(0)
+        private set
+    var settingsCommit = 0
+        private set
+    var pendingSettings: Boolean? = null
+        private set
+
+    fun beginRestore(settings: Boolean): Boolean {
+        if (state.busy || state.restoring) return false
+        pendingSettings = settings
+        state = state.copy(restoring = true, outcome = null)
+        return true
+    }
+
+    fun cancelRestore() {
+        if (pendingSettings == null) return
+        pendingSettings = null
+        state = state.copy(restoring = false)
+    }
+
+    fun restore(job: (Boolean) -> SaveOutcome) {
+        val settings = pendingSettings ?: return
+        pendingSettings = null
+        run(export = false, settings = settings) { job(settings) }
+    }
+
+    fun export(job: () -> SaveOutcome) {
+        if (!state.busy && !state.restoring) run(export = true, settings = false, job)
+    }
+
+    fun failRestore(error: String) {
+        cancelRestore()
+        state = state.copy(outcome = SaveOutcome.Failed(false, error))
+    }
+
+    private fun run(export: Boolean, settings: Boolean, job: () -> SaveOutcome) {
+        state = state.copy(busy = true, outcome = null)
+        execute {
+            val outcome = runCatching(job).getOrElse { SaveOutcome.Failed(export, it.message ?: it.toString()) }
+            publish {
+                if (outcome is SaveOutcome.Imported) {
+                    if (settings) settingsCommit = commit + 1
+                    commit++
+                }
+                state = SaveState(outcome = outcome)
+            }
+        }
+    }
+}
+
+internal val saveTransfers = SaveTransfers(
+    execute = { Thread(it).start() },
+    publish = { Handler(Looper.getMainLooper()).post(it) },
 )
 
 fun parseSaveReply(s: String, export: Boolean): SaveOutcome {

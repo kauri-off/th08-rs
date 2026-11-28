@@ -642,14 +642,15 @@ pub fn format_time(frames: u64) -> String {
     format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
+fn run_json(r: &RunInfo) -> Value {
+    json!({
+        "t": r.t, "mode": r.mode.map_or("", Mode::key), "shot": r.shot, "diff": r.diff,
+        "stage": r.stage, "score": r.score, "frames": r.frames, "deaths": r.deaths, "bombs": r.bombs,
+        "continues": r.continues, "reason": r.reason.map_or("", EndReason::key),
+    })
+}
+
 pub fn summary_json(s: &Summary) -> Value {
-    let run = |r: &RunInfo| {
-        json!({
-            "t": r.t, "mode": r.mode.map_or("", Mode::key), "shot": r.shot, "diff": r.diff,
-            "stage": r.stage, "score": r.score, "frames": r.frames, "deaths": r.deaths, "bombs": r.bombs,
-            "continues": r.continues, "reason": r.reason.map_or("", EndReason::key),
-        })
-    };
     json!({
         "frames": s.frames,
         "runs": s.runs,
@@ -660,7 +661,7 @@ pub fn summary_json(s: &Summary) -> Value {
         "failed": s.failed.iter().map(|c| {
             json!({"card": c.card, "name": c.name, "attempts": c.attempts, "captures": c.captures})
         }).collect::<Vec<_>>(),
-        "last": s.last.iter().map(run).collect::<Vec<_>>(),
+        "last": s.last.iter().map(run_json).collect::<Vec<_>>(),
     })
 }
 
@@ -685,8 +686,47 @@ pub mod bridge {
         }
     }
 
+    fn asset_names(_r: &Value) -> Option<Vec<Option<String>>> {
+        #[cfg(target_os = "android")]
+        {
+            use std::os::fd::FromRawFd as _;
+            let fd = i32::try_from(_r["fd"].as_i64()?)
+                .ok()
+                .filter(|&fd| fd >= 0)?;
+            // SAFETY: fcntl checks the borrowed descriptor and returns a new owned one.
+            let fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if fd < 0 {
+                return None;
+            }
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+            let len = usize::try_from(_r["len"].as_u64()?).ok()?;
+            return scoreview::ecl_names_from_asset(
+                fd,
+                _r["off"].as_u64()?,
+                len,
+                _r["pack"] == true,
+            );
+        }
+        #[cfg(not(target_os = "android"))]
+        None
+    }
+
     pub fn run(r: &Value) -> Result<Value, String> {
         let dir = PathBuf::from(r["dir"].as_str().ok_or("no dir")?);
+        let sum = super::summarize(&super::read(&super::path(&dir)));
+        if r["summary"].as_bool() == Some(true) {
+            let last = sum.last.first().map(|run| {
+                let mut run = super::run_json(run);
+                keys(&mut run);
+                run
+            });
+            return Ok(json!({
+                "runs": sum.runs,
+                "frames": sum.frames,
+                "best": sum.by_pair.values().map(|&(_, best)| best).max().unwrap_or(0),
+                "last": last,
+            }));
+        }
         let game = r["game"].as_str().map(PathBuf::from);
         let mut s = crate::settings::Settings::game_environment(crate::settings::PlatformDirs {
             config: Some(dir.clone()),
@@ -697,18 +737,17 @@ pub mod bridge {
         if let Some(l) = r["lang"].as_str().and_then(crate::i18n::Lang::from_code) {
             s.set_from(crate::settings::Origin::Cli, "language", l.code())?;
         }
-        let ecl = game
-            .as_deref()
-            .map(scoreview::ecl_names)
+        let ecl = asset_names(r)
+            .or_else(|| game.as_deref().map(scoreview::ecl_names))
             .unwrap_or_default();
         let pack = crate::packs::select(&s);
         let db = pack.as_ref().map(|m| &m.text.db);
-        let sum = super::summarize(&super::read(&super::path(&dir)));
-        let sd = scoreview::read(&dir).map(|sd| scoreview::view(&sd, db, &ecl));
+        let sd =
+            scoreview::read_optional(&dir).map(|sd| sd.map(|sd| scoreview::view(&sd, db, &ecl)));
         let names: Vec<String> = (0..th08_core::scoredat::CARDS)
             .map(|i| match &sd {
-                Ok(v) => v.cards[i].name.clone(),
-                Err(_) => scoreview::card_name(u16::try_from(i).unwrap_or(u16::MAX), db, &ecl, b"")
+                Ok(Some(v)) => v.cards[i].name.clone(),
+                _ => scoreview::card_name(u16::try_from(i).unwrap_or(u16::MAX), db, &ecl, b"")
                     .unwrap_or_default(),
             })
             .collect();
@@ -736,7 +775,7 @@ pub mod bridge {
             "rank_keys": (0..5u8).map(|i| rank_key(i).unwrap_or("")).collect::<Vec<_>>(),
         });
         match sd {
-            Ok(v) => {
+            Ok(Some(v)) => {
                 let mut j = scoreview::view_json(&v);
                 if let Some(a) = j["scores"].as_array_mut() {
                     a.iter_mut().for_each(keys);
@@ -753,6 +792,7 @@ pub mod bridge {
                 }
                 out["scoredat"] = j;
             }
+            Ok(None) => {}
             Err(e) => out["sd_error"] = json!(e),
         }
         Ok(out)
@@ -1069,6 +1109,27 @@ mod tests {
                 Some(&(5, e.clone()))
             );
         }
+    }
+
+    #[test]
+    fn bridge_summary_and_missing_or_damaged_scores() {
+        let d = tmp("bridge-summary");
+        append(&path(&d), &sample(), 3).unwrap();
+        let req = json!({"dir": d, "lang": "en"});
+        let full = bridge::run(&req).unwrap();
+        assert!(full.get("sd_error").is_none());
+
+        std::fs::write(d.join("score.dat"), b"broken").unwrap();
+        let full = bridge::run(&req).unwrap();
+        assert!(full["sd_error"].as_str().unwrap().contains("score.dat"));
+        assert!(full.get("scoredat").is_none());
+
+        let summary = bridge::run(&json!({"dir": d, "summary": true})).unwrap();
+        assert_eq!(summary["runs"], full["stats"]["runs"]);
+        assert_eq!(summary["frames"], full["stats"]["frames"]);
+        assert_eq!(summary["best"], full["stats"]["pairs"][0]["best"]);
+        assert_eq!(summary["last"], full["stats"]["last"][0]);
+        assert!(summary.get("sd_error").is_none());
     }
 
     #[test]

@@ -173,6 +173,7 @@
   <string name="stats_col_failed">失敗</string>
   <string name="stats_col_captured">取得</string>
   <string name="stats_none_title">まだ記録がありません</string>
+  <string name="stats_score_error">score.dat を読み込めません: %1$s</string>
   <string name="stats_unavailable">統計を読み込めません</string>
   <string name="replays_damaged">破損しているかリプレイではありません</string>
   <plurals name="changed_count">
