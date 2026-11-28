@@ -287,17 +287,25 @@ fn card_confirm_card_makes_no_gpu_objects() {
 }
 
 fn settings_rig(lang: &str) -> Rig {
+    settings_fixture(lang, (1920, 720), true)
+}
+
+fn settings_fixture(lang: &str, size: (u32, u32), overlay: bool) -> Rig {
     let mut s = Settings::default();
     s.scene_ui = true;
     s.set_from(crate::settings::Origin::Cli, "language", lang)
         .unwrap();
     let shot = Shot {
-        touch: true,
+        touch: overlay,
         density: 2.75,
-        settings: Some(1),
+        settings: Some(usize::from(overlay)),
         ..Shot::default()
     };
-    Rig::new(&s, (1920, 720), SafeArea::default(), &shot)
+    let mut r = Rig::new(&s, size, SafeArea::default(), &shot);
+    r.lay = window_layout(r.safe, size, shot.density, true, s.blit.integer);
+    r.model.set_context(r.state().context(&r.lay));
+    r.model.apply(Input::Pointer { touch: true });
+    r
 }
 
 fn gesture(rig: &mut Rig, scene: &Scene, from: PhysicalPosition<f64>, dx: f64, dy: f64) {
@@ -545,4 +553,270 @@ fn settings_page_reset_and_pointer_tabs_update_without_another_event() {
     r.tap(settings::BACK);
     assert_eq!(r.model.page(), Page::Card);
     assert!(r.model.take_frame());
+}
+
+#[test]
+fn settings_picture_pointer_edit_redraws_after_the_app_applies_the_blit() {
+    use crate::platform::portmenu::SceneCard;
+    use crate::settings::{Group, Origin};
+
+    let mut config = Settings::default();
+    config.scene_ui = true;
+    let mut r = Rig::new(&config, (1920, 1080), SafeArea::default(), &Shot::default());
+    let picture = r
+        .model
+        .tabs()
+        .iter()
+        .position(|&g| g == Group::Display)
+        .unwrap();
+    r.model.open_settings(picture);
+    let scene = r.settings_frame(0.0);
+    let row = r
+        .model
+        .keys()
+        .iter()
+        .position(|k| *k == "brightness")
+        .unwrap();
+    let at = center(&scene, settings::row_tag(row) | LESS);
+    let mut card = SceneCard {
+        shown: Some(scene),
+        shown_blit: Some(config.blit),
+        ..SceneCard::default()
+    };
+    card.on_event(
+        &WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: at,
+        },
+        &mut r.model,
+    );
+    card.on_event(&mouse(ElementState::Pressed), &mut r.model);
+    r.model.take_frame();
+    card.on_event(&mouse(ElementState::Released), &mut r.model);
+    assert!(card.effects.contains(&Effect::SettingsChanged));
+    assert!(r.model.take_frame());
+    assert!(!r.model.take_frame());
+    assert!(!card.blit_needs_frame(config.blit));
+
+    for (key, value) in r.model.live_values() {
+        config.set_from(Origin::Launcher, key, &value).unwrap();
+    }
+    assert!(card.blit_needs_frame(config.blit));
+    assert!(!r.model.take_frame());
+    card.shown_blit = Some(config.blit);
+    assert!(!card.blit_needs_frame(config.blit));
+}
+
+#[test]
+fn settings_resize_reveals_key_focus_and_preserves_touch_scroll() {
+    use crate::menu_model::{Cursor, Target};
+    use crate::platform::portmenu::SceneCard;
+
+    for modality in [Modality::Keys, Modality::Touch] {
+        let mut r = settings_rig("en");
+        r.size = (1920, 1920);
+        r.lay = window_layout(r.safe, r.size, 2.75, true, false);
+        let row = r.model.keys().len();
+        let tag = settings::row_tag(row);
+        r.model.apply(Input::Tap(Target::Row(row)));
+        r.model.apply(Input::Disarm);
+        if modality == Modality::Keys {
+            r.model.apply(Input::Nav(Nav::Down));
+        }
+        let large = r.settings_frame(0.0);
+        assert_eq!(r.model.cursor(), Cursor::Row(row));
+        assert_eq!(r.model.modality(), modality);
+        assert_eq!(r.model.scroll(), 0.0);
+        assert!(large.hits.iter().any(|h| h.tag == tag));
+
+        let mut card = SceneCard {
+            shown: Some(large),
+            ..SceneCard::default()
+        };
+        r.size = (1920, 720);
+        r.lay = window_layout(r.safe, r.size, 2.75, true, false);
+        assert!(card.on_event(
+            &WindowEvent::Resized(winit::dpi::PhysicalSize::from(r.size)),
+            &mut r.model,
+        ));
+        assert!(!r.model.moved());
+        let shrunk = r.settings_frame(0.0);
+        assert_eq!(r.model.cursor(), Cursor::Row(row));
+        if modality == Modality::Keys {
+            assert!(r.model.scroll() > 0.0);
+            assert!(shrunk.hits.iter().any(|h| h.tag == tag));
+            assert!(!r.model.armed());
+            r.model.apply(Input::Nav(Nav::Activate));
+            assert!(r.model.armed());
+        } else {
+            assert_eq!(r.model.scroll(), 0.0);
+            assert!(shrunk.hits.iter().all(|h| h.tag != tag));
+        }
+    }
+}
+
+#[test]
+fn settings_touch_tabs_and_rows_are_reachable_with_or_without_the_overlay() {
+    for size in [(720, 1920), (1920, 720)] {
+        for lang in ["en", "ru", "ja"] {
+            for overlay in [true, false] {
+                let mut r = settings_fixture(lang, size, overlay);
+                let tabs = r.model.tabs();
+                assert_eq!(tabs.contains(&crate::settings::Group::Touch), overlay);
+                for (tab, group) in tabs.into_iter().enumerate() {
+                    let case = format!("{size:?}, {lang}, overlay={overlay}, {group:?}");
+                    let tag = check_touch_tabs(&mut r, tab, &case);
+                    r.tap(tag);
+                    assert_eq!(r.model.tab(), tab, "{case}");
+                    check_touch_and_key_rows(&mut r, tag, &case);
+                }
+            }
+        }
+    }
+}
+
+fn check_touch_tabs(r: &mut Rig, tab: usize, case: &str) -> u32 {
+    let scene = r.settings_frame(0.0);
+    let viewport = Rect::new(
+        0.0,
+        0.0,
+        r.size.0 as f32 / scene.scale,
+        r.size.1 as f32 / scene.scale,
+    );
+    let list = settings_viewport(&scene);
+    assert!(inside(list, viewport), "{case}, {list:?}");
+    let regions: Vec<_> = scene
+        .hits
+        .iter()
+        .filter(|h| settings::tab_index(h.tag).is_some())
+        .collect();
+    let dp = scene.scale / r.lay.density;
+    assert_eq!(regions.len(), r.model.tabs().len(), "{case}");
+    for (i, region) in regions.iter().enumerate() {
+        let rect = region.rect;
+        assert!(
+            inside(rect, viewport) && !overlap(rect, list),
+            "{case}, {rect:?}"
+        );
+        assert!(rect.w.min(rect.h) * dp >= 47.99, "{case}, {rect:?}");
+        assert!(
+            regions[..i].iter().all(|other| !overlap(rect, other.rect)),
+            "{case}"
+        );
+        let labels: Vec<_> = scene
+            .cmds
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Cmd::Text(t)
+                    if t.x == rect.x + 5.0
+                        && t.baseline > rect.y
+                        && t.baseline < rect.y + rect.h =>
+                {
+                    Some(t)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!labels.is_empty(), "{case}, {rect:?}");
+        assert!(
+            labels.iter().all(|t| t.size * dp >= 12.99),
+            "{case}, {labels:?}"
+        );
+    }
+    assert_eq!(
+        settings::tab_index(regions[tab].tag),
+        Some(crate::menu_model::Target::Tab(tab))
+    );
+    regions[tab].tag
+}
+
+fn settings_viewport(scene: &Scene) -> Rect {
+    scene
+        .hits
+        .iter()
+        .find(|h| h.tag == settings::LIST)
+        .unwrap()
+        .rect
+}
+
+fn check_touch_and_key_rows(r: &mut Rig, tab: u32, case: &str) {
+    use crate::menu_model::Cursor;
+
+    let last = r.model.keys().len();
+    for row in 0..=last {
+        let top = r.settings_layout().geometry.tops[row];
+        r.model.apply(Input::ScrollTo(top));
+        let scene = r.settings_frame(0.0);
+        let tag = settings::row_tag(row);
+        let region = scene
+            .hits
+            .iter()
+            .find(|h| h.tag == tag)
+            .unwrap_or_else(|| panic!("{case}, row {row}"));
+        assert!(
+            inside(region.rect, settings_viewport(&scene)),
+            "{case}, {region:?}"
+        );
+        assert!(
+            region.rect.h * scene.scale / r.lay.density >= 47.99,
+            "{case}, {region:?}"
+        );
+        let at = PhysicalPosition::new(
+            f64::from((region.rect.x + 1.0) * scene.scale),
+            f64::from((region.rect.y + region.rect.h * 0.5) * scene.scale),
+        );
+        r.event(&touch(TouchPhase::Started, at), &scene);
+        r.event(&touch(TouchPhase::Ended, at), &scene);
+        assert_eq!(r.model.cursor(), Cursor::Row(row), "{case}");
+    }
+    assert!(r.model.armed());
+    r.tap(tab);
+    r.model.apply(Input::Nav(Nav::Down));
+    for row in 0..=last {
+        let scene = r.settings_frame(0.0);
+        assert_eq!(r.model.cursor(), Cursor::Row(row), "{case}");
+        assert!(
+            scene.hits.iter().any(|h| h.tag == settings::row_tag(row)),
+            "{case}, row {row}"
+        );
+        r.model.apply(Input::Nav(Nav::Down));
+    }
+}
+
+#[test]
+fn settings_cut_row_has_no_ink_or_targets_but_still_scrolls() {
+    let mut r = settings_rig("en");
+    let geometry = r.settings_layout().geometry;
+    let row_label = r.model.store.row_text(VOLUME, crate::i18n::Lang::En).0;
+    let label = |scene: &Scene| {
+        scene.cmds.iter().find_map(|cmd| match cmd {
+            Cmd::Text(t) if t.text == row_label => Some(t.color),
+            _ => None,
+        })
+    };
+    let full = r.settings_frame(0.0);
+    let color = label(&full).unwrap();
+    r.model.apply(Input::ScrollTo(geometry.tops[1] * 0.2));
+    assert_eq!(label(&r.settings_frame(0.0)), Some(color.fade(1.0 / 3.0)));
+
+    r.model.apply(Input::ScrollTo(geometry.tops[1] * 0.4));
+    let cut = r.settings_frame(0.0);
+    assert_eq!(label(&cut), None);
+    assert!(
+        cut.hits
+            .iter()
+            .all(|h| settings::row_index(h.tag) != Some(0))
+    );
+    let list = settings_viewport(&cut);
+    let at = PhysicalPosition::new(
+        f64::from((list.x + list.w * 0.5) * cut.scale),
+        f64::from((list.y + 10.0) * cut.scale),
+    );
+    let before = r.model.live_values();
+    r.event(&touch(TouchPhase::Started, at), &cut);
+    assert!(r.event(&touch(TouchPhase::Ended, at), &cut).is_empty());
+    let offset = r.model.scroll();
+    gesture(&mut r, &cut, at, 0.0, -54.0);
+    assert!(r.model.scroll() > offset);
+    assert_eq!(r.model.live_values(), before);
 }

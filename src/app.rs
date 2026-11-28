@@ -430,8 +430,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
             return el.set_control_flow(flow);
         }
-        if let (Shell::PortMenu(_, m), Some(w)) = (&mut self.shell, &self.window) {
-            m.request_frames(w);
+        if let (Shell::PortMenu(r, m), Some(w)) = (&mut self.shell, &self.window) {
+            m.request_frames(w, gfx(&mut r.ctx).blit_options);
         }
         let (waiting, repaint_at) = match &self.shell {
             Shell::Setup(ui) | Shell::Error(ui) => (

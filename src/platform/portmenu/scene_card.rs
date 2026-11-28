@@ -406,7 +406,7 @@ impl Row {
         let primary = it == Item::Resume && card.metrics.lay.touch && !card.model.bar() && active;
         let hover = card.model.hovered() == Some(Hit::Item(it)) && active;
         let pressed = card.pressed(tag(it, ROW)) && active;
-        marker(s, band, keyed, primary, hover, pressed, card.shape);
+        card.marker(s, band, keyed, primary, hover, pressed, 1.0);
         if active {
             s.hit(band, tag(it, ROW));
         }
@@ -450,39 +450,7 @@ impl Row {
             self.value,
             rect,
             if active { 1.0 } else { 0.3 },
-        );
-    }
-}
-
-fn marker(
-    s: &mut Scene,
-    r: Rect,
-    keyed: bool,
-    primary: bool,
-    hover: bool,
-    pressed: bool,
-    shape: Shape,
-) {
-    if keyed || primary || hover || pressed {
-        let tint = if pressed { PRESSED } else { BAND };
-        s.rect(
-            r,
-            if shape == Shape::Column {
-                tint.fade(0.8)
-            } else {
-                tint
-            },
-        );
-    }
-    if keyed || primary {
-        s.rect(
-            Rect::new(
-                r.x,
-                r.y + r.h * 0.2,
-                if keyed { 4.0 } else { 5.0 },
-                r.h * 0.6,
-            ),
-            ACCENT,
+            active,
         );
     }
 }
@@ -504,6 +472,39 @@ struct Card<'a, 'b> {
 }
 
 impl Card<'_, '_> {
+    #[expect(clippy::too_many_arguments, reason = "independent marker states")]
+    fn marker(
+        &self,
+        s: &mut Scene,
+        r: Rect,
+        keyed: bool,
+        primary: bool,
+        hover: bool,
+        pressed: bool,
+        opacity: f32,
+    ) {
+        if keyed || primary || hover || pressed {
+            let tint = if pressed { PRESSED } else { BAND };
+            let alpha = if self.shape == Shape::Column {
+                0.8
+            } else {
+                1.0
+            };
+            s.rect(r, tint.fade(alpha * opacity));
+        }
+        if keyed || primary {
+            s.rect(
+                Rect::new(
+                    r.x,
+                    r.y + r.h * 0.2,
+                    if keyed { 4.0 } else { 5.0 },
+                    r.h * 0.6,
+                ),
+                ACCENT.fade(opacity),
+            );
+        }
+    }
+
     fn pressed(&self, row: u32) -> bool {
         self.model.modality() == Modality::Touch
             && self
@@ -546,7 +547,7 @@ impl Card<'_, '_> {
         });
     }
 
-    fn control(&self, s: &mut Scene, base: u32, value: Value, r: Rect, opacity: f32) {
+    fn control(&self, s: &mut Scene, base: u32, value: Value, r: Rect, opacity: f32, active: bool) {
         let Value {
             control,
             cell,
@@ -557,7 +558,6 @@ impl Card<'_, '_> {
         } else {
             r.h
         };
-        let active = opacity == 1.0;
         let settings = self.model.page() == crate::menu_model::Page::Settings;
         let ink = |c: Color| c.fade(opacity);
         let label = |s: &mut Scene, word: &str, rect, selected| {
@@ -839,15 +839,7 @@ impl Card<'_, '_> {
             let lit = self.model.hovered() == Some(Hit::Yes(yes));
             let safe = !yes && self.model.modality() == Modality::Touch;
             let r = strip.band_at(y, h);
-            marker(
-                s,
-                r,
-                keyed,
-                false,
-                lit || safe,
-                self.pressed(tag),
-                self.shape,
-            );
+            self.marker(s, r, keyed, false, lit || safe, self.pressed(tag), 1.0);
             s.hit(r, tag);
             let ty = y + (h - text.height()) / 2.0;
             text.draw(

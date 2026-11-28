@@ -65,13 +65,35 @@ impl SettingsLayout {
         let groups = model.tabs();
         let split = lay.shape == Shape::Split
             && 46.0 + ty.tap.max(64.0) + groups.len() as f32 * ty.tap.max(120.0) <= h;
+        let lang = model.store.lang();
+        let tab_label = |g| match g {
+            Group::Display => i18n::ui(lang, "settings_picture"),
+            Group::Accessibility => i18n::ui(lang, "settings_advanced"),
+            _ => i18n::group_title(lang, g),
+        };
+        let min_size = lay.font(13.0, 13.0);
+        let tab_min = if lay.touch && !split {
+            let widest_piece = groups
+                .iter()
+                .flat_map(|&g| unbreakable(tab_label(g)))
+                .map(|piece| measure.width(piece, Face::Serif, min_size))
+                .fold(0.0, f32::max);
+            ty.tap.max(widest_piece + 8.0)
+        } else {
+            0.0
+        };
+        let pad = if split { 44.0f32 } else { 28.0 }.min(w * 0.09);
         let p = match lay.shape {
             Shape::Split => fx + fw * 416.0 / 640.0,
             Shape::Pillar => fx + fw * 421.33 / 640.0,
             Shape::Column => (fx + fw * 360.0 / 640.0).min(x + w - 534.0),
+        };
+        let p = if tab_min > 0.0 && w > h {
+            p.min(x + w - groups.len() as f32 * tab_min - pad * 2.0)
+        } else {
+            p
         }
         .max(x);
-        let pad = if split { 44.0f32 } else { 28.0 }.min(w * 0.09);
         let panel = Rect::new(p, 0.0, size.0 as f32 / u - p, size.1 as f32 / u);
         let rail = split.then(|| Rect::new(0.0, 0.0, fx, panel.h));
         let text = Strip {
@@ -80,16 +102,16 @@ impl SettingsLayout {
             x: p + pad,
             w: (x + w - p - pad * 2.0).max(1.0),
         };
-        let lang = model.store.lang();
-        let size = lay.font(if split { 30.0 } else { 22.0 }, 13.0);
-        let tab_label = |g| match g {
-            Group::Display => i18n::ui(lang, "settings_picture"),
-            Group::Accessibility => i18n::ui(lang, "settings_advanced"),
-            _ => i18n::group_title(lang, g),
-        };
         let top = top + 16.0;
         let head_h = 64.0f32.max(ty.tap);
-        let equal = text.w / groups.len().max(1) as f32;
+        let count = groups.len().max(1);
+        let capacity = (1..=count)
+            .take_while(|&n| n as f32 * tab_min <= text.w + 0.01)
+            .count()
+            .max(1);
+        let columns = count.div_ceil(count.div_ceil(capacity));
+        let equal = text.w / columns as f32;
+        let size = lay.font(if split { 30.0 } else { 22.0 }, 13.0);
         let largest = groups
             .iter()
             .map(|&g| measure.width(tab_label(g), Face::Serif, size))
@@ -97,7 +119,7 @@ impl SettingsLayout {
         let size = if split {
             size
         } else {
-            (size * (equal - 8.0).max(1.0) / largest).clamp(lay.font(13.0, 13.0), size)
+            (size * (equal - 8.0).max(1.0) / largest).clamp(min_size, size)
         };
         let (tab_x, tab_y, tab_w, tab_h) = if split {
             let tx = x + 20.0;
@@ -124,7 +146,15 @@ impl SettingsLayout {
                 let r = if split {
                     Rect::new(tab_x, tab_y + i as f32 * tab_h, tab_w, tab_h)
                 } else {
-                    Rect::new(tab_x + i as f32 * tab_w, tab_y, tab_w, tab_h)
+                    let line = i / columns;
+                    let cells = (groups.len() - line * columns).min(columns);
+                    let indent = (text.w - cells as f32 * tab_w) * 0.5;
+                    Rect::new(
+                        tab_x + indent + (i % columns) as f32 * tab_w,
+                        tab_y + line as f32 * tab_h,
+                        tab_w,
+                        tab_h,
+                    )
                 };
                 (
                     r,
@@ -150,7 +180,11 @@ impl SettingsLayout {
             measure,
         );
 
-        let list_y = if split { top } else { tab_y + tab_h + 8.0 };
+        let list_y = if split {
+            top
+        } else {
+            tab_y + groups.len().div_ceil(columns) as f32 * tab_h + 8.0
+        };
         let footer =
             measure.line(Face::Sans, help_size).height * if split { 3.0 } else { 5.0 } + 12.0;
         let height = (h - (list_y - (top - 16.0)) - footer - 16.0).max(base_h.min(h * 0.4));
@@ -320,14 +354,14 @@ impl SettingsLayout {
         for (i, (r, label)) in std::mem::take(&mut self.tabs).into_iter().enumerate() {
             let code = TABS + (u32::try_from(i).unwrap_or_default() << 8);
             let selected = i == model.tab();
-            marker(
+            card.marker(
                 &mut scene,
                 r,
                 selected && model.bar() && model.cursor() == Cursor::Tabs,
                 false,
                 false,
                 card.pressed(code),
-                lay.shape,
+                1.0,
             );
             let y = r.y + (r.h - label.height()) * 0.5;
             label.draw(
@@ -423,18 +457,18 @@ impl SettingsLayout {
                 let top = self.list.y + self.geometry.tops[i] - offset;
                 let h = self.geometry.tops[i + 1] - self.geometry.tops[i];
                 let visible = ((top + h).min(end) - top.max(self.list.y)).max(0.0);
-                if visible == 0.0 {
+                let share = visible / h;
+                if share <= 0.7 {
                     continue;
                 }
-                let share = visible / h.min(self.list.h);
-                let opacity = (share / 0.7).clamp(0.0, 1.0);
+                let opacity = ((share - 0.7) / 0.3).min(1.0);
                 let code = row_tag(i);
                 let band = Rect::new(self.list.x, top, rows_clip.w, h);
                 let keyed = model.bar() && model.cursor() == Cursor::Row(i);
                 let hover = model.hovered() == Some(Hit::Row(i));
-                let active = opacity == 1.0 && visible >= card.ty.tap;
+                let active = visible >= card.ty.tap;
                 if active {
-                    marker(s, band, keyed, false, hover, card.pressed(code), card.shape);
+                    card.marker(s, band, keyed, false, hover, card.pressed(code), opacity);
                 }
                 let first_hit = s.hits.len();
                 if active {
@@ -470,6 +504,7 @@ impl SettingsLayout {
                             top + h - cy,
                         ),
                         opacity,
+                        active,
                     );
                 } else {
                     s.rect(self.text.at(top + 3.0, 1.0), RULE.fade(opacity));

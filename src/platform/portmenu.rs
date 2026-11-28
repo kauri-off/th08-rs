@@ -17,7 +17,7 @@ use crate::menu_model::{
 use crate::settings::Settings;
 use crate::theme::{self, Ctl, CtlOut, CtlStyle, Edge};
 use egui::{Id, LayerId, Order, Painter, Pos2, Rect, Sense, Ui, pos2, vec2};
-use th08_render::gfx::{Gfx, OverlayTarget, SafeArea};
+use th08_render::gfx::{BlitOptions, Gfx, OverlayTarget, SafeArea};
 use winit::event::{ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
 use winit::keyboard::{KeyCode, NativeKeyCode, PhysicalKey};
 use winit::window::Window;
@@ -266,6 +266,7 @@ pub struct PortMenu {
 #[derive(Default)]
 struct SceneCard {
     shown: Option<th08_ui::scene::Scene>,
+    shown_blit: Option<BlitOptions>,
     pointer: scene_card::pointer::Pointer,
     effects: Vec<Effect>,
     input_view: Option<(MenuRenderer, Shown)>,
@@ -278,6 +279,10 @@ struct SceneCard {
 }
 
 impl SceneCard {
+    fn blit_needs_frame(&self, blit: BlitOptions) -> bool {
+        self.shown_blit.is_some_and(|shown| shown != blit)
+    }
+
     fn invalidate(&mut self, menu: &mut MenuModel) {
         self.pointer.cancel();
         self.scroll_frame = None;
@@ -559,7 +564,7 @@ impl PortMenu {
     }
 
     // The one place the menu asks for a frame; the event loop calls it after each batch of events and passes.
-    pub fn request_frames(&mut self, window: &Window) {
+    pub fn request_frames(&mut self, window: &Window, blit: BlitOptions) {
         let scene = self.scene_active();
         let slint = self.use_slint && self.edit.is_none() && !scene;
         let pressed = self.scene.as_ref().and_then(|s| s.pointer.pressed());
@@ -572,7 +577,12 @@ impl PortMenu {
         };
         self.menu.set_view_key(view_key);
         let view = slint && self.slint.as_ref().is_some_and(|m| m.adapter().is_dirty());
-        if self.menu.take_frame() | view | std::mem::take(&mut self.retry) {
+        let held = scene
+            && self
+                .scene
+                .as_ref()
+                .is_some_and(|s| s.blit_needs_frame(blit));
+        if self.menu.take_frame() | view | held | std::mem::take(&mut self.retry) {
             window.request_redraw();
         }
     }
@@ -1159,6 +1169,7 @@ impl PortMenu {
         gfx.safe = safe;
         if shown {
             let card = self.scene.as_mut().expect("active Scene");
+            card.shown_blit = Some(gfx.blit_options);
             #[cfg(all(target_os = "android", debug_assertions))]
             card.trace_present(&self.menu, &scene);
             if self.menu.page() == Page::Settings && !card.unfocused {

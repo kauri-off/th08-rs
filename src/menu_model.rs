@@ -471,7 +471,12 @@ impl MenuModel {
                 }
                 self.hover = self.next.take();
             }
-            Input::Geometry(g) => self.list = g,
+            Input::Geometry(g) => {
+                if g != self.list {
+                    self.list = g;
+                    self.settle(self.bar());
+                }
+            }
             Input::Wheel { dy } => self.scroll -= dy,
             Input::Press => self.fling = 0.0,
             Input::Disarm => self.armed = false,
@@ -501,7 +506,7 @@ impl MenuModel {
                     }
                 }
             }
-            Input::Settle => self.settle(),
+            Input::Settle => self.settle(self.moved && self.bar()),
             Input::Scrolled(v) => self.scroll = v,
             Input::ScrollTo(v) => {
                 self.scroll = v;
@@ -576,16 +581,15 @@ impl MenuModel {
             .unwrap_or(tops[n - 1])
     }
 
-    fn settle(&mut self) {
-        if let (true, Cursor::Row(r)) = (self.moved, self.cursor) {
+    fn settle(&mut self, reveal: bool) {
+        if let (true, Cursor::Row(r)) = (reveal, self.cursor) {
             let tops = &self.list.tops;
             if r + 1 < tops.len() {
                 let (ft, fb) = (tops[r], tops[r + 1]);
-                let n = tops.len() - 1;
                 if ft < self.scroll {
                     self.scroll = ft;
                 } else if fb > self.scroll + self.list.height {
-                    self.scroll = tops[..n]
+                    self.scroll = tops[..=r]
                         .iter()
                         .copied()
                         .find(|&t| fb - t <= self.list.height)
