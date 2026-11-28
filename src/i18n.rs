@@ -1,4 +1,4 @@
-//! Launcher and port-menu languages: ja / ru string tables, system locale detection and the egui CJK fallback font.
+//! Launcher and port-menu languages: ja / ru string tables, system locale detection and the launcher fallback fonts.
 
 use crate::settings::{ENTRIES, Entry, Group};
 use std::collections::HashMap;
@@ -630,7 +630,7 @@ pub fn source_strings() -> Vec<(String, &'static str)> {
 }
 
 // The system CJK face, last in the sans chain: glyphs the bundled UI face lacks (user paths, replay names).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn cjk_font(font: Option<&str>) -> Option<egui::FontData> {
     th08_render::text::system_font(font).map(egui::FontData::from_static)
 }
@@ -642,9 +642,11 @@ fn cjk_font(_: Option<&str>) -> Option<egui::FontData> {
 
 // The helper face of every script: a Noto Sans CJK JP Regular subset (OFL) of the UI tables, Latin and Cyrillic
 // included, so help lines never mix weights; `tools/i18n_font_subset` makes it.
+#[cfg(not(target_os = "android"))]
 const UI_SANS: &[u8] = include_bytes!("../i18n/fonts/NotoSansJP-launcher.otf");
 
 // `font` = the `font` setting, tried before the system font paths.
+#[cfg(not(target_os = "android"))]
 pub fn install_fonts(ctx: &egui::Context, font: Option<&str>) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
@@ -714,7 +716,7 @@ mod tests {
         use ab_glyph::Font;
         for data in [
             &include_bytes!("../i18n/fonts/NotoSansJP-launcher.otf")[..],
-            crate::theme::SERIF_FONT,
+            th08_ui::text::SERIF_FONT,
         ] {
             let font = ab_glyph::FontRef::try_from_slice(data).unwrap();
             let words = ENTRIES.iter().flat_map(|e| e.words.iter().map(|(_, w)| *w));

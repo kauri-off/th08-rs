@@ -114,8 +114,6 @@ pub enum Input {
     Frame { dt: f32 },
     // Keeps the key-focused row in view and the scroll in range.
     Settle,
-    // Where the toolkit's own list scrolled to.
-    Scrolled(f32),
     ScrollTo(f32),
 }
 
@@ -130,7 +128,7 @@ pub enum Effect {
     Hitboxes(Hitboxes),
     EditLayout,
     SettingsChanged,
-    // The model moved the list; a view with its own scroll position follows.
+    // The list scroll position was reset.
     ScrollMoved,
     // The hovered row changed: the help line needs another pass.
     HoverChanged,
@@ -279,7 +277,7 @@ impl MenuModel {
         owed
     }
 
-    // What the host draws besides the model (an open editor, the toolkit in use, the zoom); a change needs a frame.
+    // What the host draws besides the model (the editor or a pressed control); a change needs a frame.
     pub fn set_view_key(&mut self, key: u64) {
         self.bump_if(self.view_key != key);
         self.view_key = key;
@@ -507,7 +505,6 @@ impl MenuModel {
                 }
             }
             Input::Settle => self.settle(self.moved && self.bar()),
-            Input::Scrolled(v) => self.scroll = v,
             Input::ScrollTo(v) => {
                 self.scroll = v;
                 self.fling = 0.0;
@@ -922,6 +919,17 @@ mod tests {
         m
     }
 
+    fn select_sound(m: &mut MenuModel) {
+        let sound = m.tabs().iter().position(|&g| g == Group::Sound).unwrap();
+        m.apply(Input::Tap(Target::Tab(sound)));
+    }
+
+    fn sound_settings() -> MenuModel {
+        let mut m = settings();
+        select_sound(&mut m);
+        m
+    }
+
     fn nav(m: &mut MenuModel, n: Nav) -> Vec<Effect> {
         m.apply(Input::Nav(n))
     }
@@ -959,22 +967,21 @@ mod tests {
 
     #[test]
     fn left_right_change_the_value_and_on_the_tab_bar_the_tab() {
-        let mut m = settings();
+        let mut m = sound_settings();
         let v = volume(&m);
         assert_eq!(nav(&mut m, Nav::Left), [Effect::SettingsChanged]);
         assert_ne!(volume(&m), v);
+        let sound = m.tab();
         nav(&mut m, Nav::Up);
         nav(&mut m, Nav::Left);
-        assert_eq!(m.tab(), 0);
+        assert_eq!((m.tab(), m.cursor()), (sound - 1, Cursor::Tabs));
         nav(&mut m, Nav::Right);
-        assert_eq!((m.tab(), m.cursor()), (1, Cursor::Tabs));
-        nav(&mut m, Nav::Left);
-        assert_eq!(m.tab(), 0);
+        assert_eq!((m.tab(), m.cursor()), (sound, Cursor::Tabs));
     }
 
     #[test]
     fn activate_runs_a_row_and_reset_asks_first() {
-        let mut m = settings();
+        let mut m = sound_settings();
         let keys = m.keys();
         let b = keys.iter().position(|&k| k == "mute_unfocused").unwrap();
         let was = m.store.value_text("mute_unfocused");
@@ -1096,7 +1103,7 @@ mod tests {
 
     #[test]
     fn a_sideways_drag_on_a_track_sets_it() {
-        let mut m = settings();
+        let mut m = sound_settings();
         m.apply(Input::Control(Target::Row(0), CtlOut::Frac(0.5)));
         assert_eq!(volume(&m).as_deref(), Some("50"));
     }
@@ -1111,6 +1118,7 @@ mod tests {
             Modality::Keys,
         );
         m.apply(Input::Tap(Target::Item(Item::Settings)));
+        select_sound(&mut m);
         m.apply(Input::Pointer { touch: false });
         m.apply(Input::Over(Hit::Row(2)));
         assert_eq!(m.apply(Input::HoverEnd), [Effect::HoverChanged]);
@@ -1136,7 +1144,7 @@ mod tests {
 
     #[test]
     fn a_key_keeps_its_row_in_view() {
-        let mut m = settings();
+        let mut m = sound_settings();
         m.apply(Input::Geometry(list()));
         for _ in 0..3 {
             nav(&mut m, Nav::Down);
@@ -1445,23 +1453,9 @@ mod tests {
                 "crate::theme",
                 "crate::launcher",
                 "crate::platform",
-                "crate::slintui",
                 "crate::transport",
             ] {
                 assert!(!code.contains(word), "{word}");
-            }
-        }
-    }
-
-    // Focus and navigation live here, not in the Slint views.
-    #[test]
-    fn no_key_handling_in_slint() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/ui");
-        for e in std::fs::read_dir(dir).unwrap() {
-            let path = e.unwrap().path();
-            let text = std::fs::read_to_string(&path).unwrap();
-            for word in ["Key.", "key-pressed", "FocusScope", "wake"] {
-                assert!(!text.contains(word), "{word} in {}", path.display());
             }
         }
     }

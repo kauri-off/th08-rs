@@ -9,7 +9,7 @@ use th08_render::gfx::SafeArea;
 use th08_ui::scene::{Arrow, Color, Dir, Face, Rect, Ring, Round, Scene, Text};
 use th08_ui::text::{Measure, wrap_lines};
 
-#[cfg(all(feature = "ui-check", not(target_arch = "wasm32")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub mod check;
 pub(super) mod pointer;
 pub(super) mod settings;
@@ -56,6 +56,28 @@ fn target(tag: u32, model: &MenuModel) -> Option<Hit> {
             .into_iter()
             .find(|i| *i as u32 == tag >> 8)
             .map(Hit::Item),
+    }
+}
+
+#[cfg(all(target_os = "android", debug_assertions))]
+pub(super) fn trace_targets(menu: &MenuModel, scene: &Scene) {
+    use crate::menu_model::{Page, Target};
+    for hit in &scene.hits {
+        let name = match (menu.page(), hit.tag) {
+            (Page::Settings, settings::BACK) => "back",
+            (Page::Settings, code) if matches!(settings::tab_index(code), Some(Target::Tab(tab)) if tab != menu.tab()) => {
+                "tab"
+            }
+            (Page::Card, KEEP) => "keep",
+            (Page::Card, code) if code == tag(Item::Resume, ROW) => "resume",
+            (Page::Card, code) if code == tag(Item::Settings, ROW) => "settings",
+            (Page::Card, code) if code == tag(Item::Retry, ROW) => "retry",
+            _ => continue,
+        };
+        let r = hit.rect;
+        let x = ((r.x + r.w * 0.5) * scene.scale).round();
+        let y = ((r.y + r.h * 0.5) * scene.scale).round();
+        log::info!("scene target: {name} {x} {y}");
     }
 }
 

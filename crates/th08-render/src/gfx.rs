@@ -1341,7 +1341,7 @@ impl Gfx {
         &self.instance
     }
 
-    // Number of `rebuild`s so far: a caller holding its own GPU objects (egui renderer) remakes them when it changes.
+    // Number of `rebuild`s so far: a caller holding its own GPU objects remakes them when it changes.
     pub fn generation(&self) -> u32 {
         self.generation
     }
@@ -2288,28 +2288,6 @@ impl Gfx {
         self.clear_batches();
     }
 
-    // Port UI over a held game (port menu): the last rendered 640×480 frame blitted again, then
-    // `paint` on the window target; no batches run, the frame texture is untouched. False: no frame was presented.
-    pub fn present_last(
-        &mut self,
-        paint: impl FnOnce(OverlayTarget<'_>, &mut wgpu::CommandEncoder),
-    ) -> bool {
-        self.paint_held(|g, view, enc| {
-            let size = (g.config.width, g.config.height);
-            paint(
-                OverlayTarget {
-                    device: &g.device,
-                    queue: &g.queue,
-                    view,
-                    format: g.config.format,
-                    size,
-                    frame: g.frame_rect(size.0, size.1),
-                },
-                enc,
-            );
-        })
-    }
-
     fn paint_held(
         &mut self,
         paint: impl FnOnce(&mut Self, &wgpu::TextureView, &mut wgpu::CommandEncoder),
@@ -2329,7 +2307,7 @@ impl Gfx {
         true
     }
 
-    // `present_last` with `scene` drawn over the held frame.
+    // Draws `scene` over the held frame.
     pub fn present_scene(&mut self, scene: &th08_ui::scene::Scene) -> bool {
         self.paint_held(|g, view, enc| {
             g.draw_scene(scene, view, (g.config.width, g.config.height), enc);
@@ -2361,7 +2339,7 @@ impl Gfx {
         self.scene.as_mut()
     }
 
-    // `present_last` with this device's own overlays (held replay frame).
+    // Redraws the held frame and this device's overlays.
     pub fn present_held(&mut self) -> bool {
         self.paint_held(|g, view, enc| {
             g.paint_overlay(enc, view, (g.config.width, g.config.height), false);

@@ -982,10 +982,8 @@ impl Model {
                     tilde(&t)
                 }
             }
-            Folder::Web(n) | Folder::Bundled(n) if n.is_empty() => {
-                i18n::ui(lang, "no_files").into()
-            }
-            Folder::Web(n) | Folder::Bundled(n) => n.join(", "),
+            Folder::Web(n) if n.is_empty() => i18n::ui(lang, "no_files").into(),
+            Folder::Web(n) => n.join(", "),
         };
         let native = matches!(self.folder, Folder::Native)
             && cfg!(not(any(target_arch = "wasm32", target_os = "android")));

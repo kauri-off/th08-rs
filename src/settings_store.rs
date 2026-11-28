@@ -33,7 +33,6 @@ pub enum CtlOut {
 #[derive(Clone, Copy)]
 pub(crate) struct LiveRows {
     touch: bool,
-    scene: bool,
 }
 
 // A row's value, typed by the entry's `Kind`; "" / None = unset. `text` is the port.cfg / `Settings` value text.
@@ -156,6 +155,7 @@ impl Row {
         changed
     }
 
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn error(&self) -> Option<String> {
         (!self.value.is_unset()).then(|| self.e.check(&self.value.text()).err())?
     }
@@ -272,6 +272,7 @@ impl SettingsStore {
     }
 
     // Writes port.cfg even with no row edited: it also drops the developer keys the file holds.
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn write_all(&self) {
         let changes = self.changes();
         if !changes.is_empty() || self.dirs.config.is_some() {
@@ -285,37 +286,22 @@ impl SettingsStore {
     pub fn port_menu(s: &Settings, touch: bool) -> Self {
         let mut m = Self::new(s);
         m.dev = false;
-        m.live = Some(LiveRows {
-            touch,
-            scene: s.scene_ui,
-        });
+        m.live = Some(LiveRows { touch });
         m
     }
 
-    // The port menu's settings tabs: the groups with shown rows, Sound first.
+    // The port menu's settings tabs: the groups with shown rows, in display order.
     pub fn live_tabs(&self) -> Vec<Group> {
-        const FIRST: [Group; 5] = [
-            Group::Sound,
-            Group::Display,
-            Group::Accessibility,
-            Group::Touch,
-            Group::Language,
-        ];
-        const SCENE: [Group; 5] = [
+        const ORDER: [Group; 5] = [
             Group::Touch,
             Group::Sound,
             Group::Display,
             Group::Language,
             Group::Accessibility,
         ];
-        let order = if self.live.is_some_and(|l| l.scene) {
-            &SCENE
-        } else {
-            &FIRST
-        };
-        order
+        ORDER
             .iter()
-            .chain(Group::ALL.iter().filter(|g| !order.contains(g)))
+            .chain(Group::ALL.iter().filter(|g| !ORDER.contains(g)))
             .copied()
             .filter(|&g| !self.live_rows(g).is_empty())
             .collect()
@@ -327,17 +313,13 @@ impl SettingsStore {
             .filter(|&i| {
                 self.shown(i) && {
                     let e = self.rows[i].e;
-                    let section = if self.live.is_some_and(|l| l.scene) {
-                        match e.key {
-                            "pause_unfocused"
-                            | "input_display"
-                            | "input_display_opacity"
-                            | "screenshot_size" => Group::Accessibility,
-                            "brightness" | "color_filter" => Group::Display,
-                            _ => e.group,
-                        }
-                    } else {
-                        e.group
+                    let section = match e.key {
+                        "pause_unfocused"
+                        | "input_display"
+                        | "input_display_opacity"
+                        | "screenshot_size" => Group::Accessibility,
+                        "brightness" | "color_filter" => Group::Display,
+                        _ => e.group,
                     };
                     section == g
                 }
@@ -433,6 +415,7 @@ impl SettingsStore {
         self.rows.iter_mut().find(|r| r.e.key == key).unwrap()
     }
 
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn game_dir(&self) -> String {
         self.row("game_dir").value.text()
     }
@@ -468,6 +451,7 @@ impl SettingsStore {
     }
 
     // Active Cheats rows as edited on screen (keys).
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn active_cheats(&self) -> Vec<&'static str> {
         self.rows
             .iter()
@@ -476,6 +460,7 @@ impl SettingsStore {
             .collect()
     }
 
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn reset(&mut self) {
         for r in self.rows.iter_mut().filter(|r| r.e.key != "game_dir") {
             r.set(r.default_value());

@@ -638,20 +638,21 @@ impl SettingsLayout {
                 )
             });
             let footer = Rect::new(self.text.x, end + 8.0, self.text.w, self.footer - 8.0);
-            scene.clipped(footer, |s| {
-                let help = Lines::new(
-                    measure,
-                    &sentence(help),
-                    Face::Sans,
-                    self.help_size,
-                    footer.w,
-                );
-                let y = footer.y + help.height() + 3.0;
-                help.draw(s, footer.x, footer.y, NOTE, 1.0, false);
-                if model.modality() != Modality::Touch {
-                    card.settings_hints(s, footer, y);
-                }
-            });
+            let mut help = Lines::new(
+                measure,
+                &sentence(help),
+                Face::Sans,
+                self.help_size,
+                footer.w,
+            );
+            while help.height() > footer.h && !help.lines.is_empty() {
+                help.lines.pop();
+            }
+            let y = footer.y + help.height() + 3.0;
+            help.draw(scene, footer.x, footer.y, NOTE, 1.0, false);
+            if model.modality() != Modality::Touch {
+                card.settings_hints(scene, footer, y);
+            }
         }
     }
 
@@ -828,12 +829,15 @@ impl Card<'_, '_> {
     fn settings_hints(&self, s: &mut Scene, footer: Rect, mut y: f32) {
         let h = self.measure.line(Face::Sans, self.ty.hint).height + 4.0;
         let mut x = footer.x;
-        for (key, label) in hint_items(
+        let bottom = footer.y + footer.h;
+        let items = hint_items(
             &self.words,
             &self.metrics.state,
             &self.metrics.lay,
             &super::super::Hints::Settings,
-        ) {
+        );
+        let has_hints = !items.is_empty();
+        for (key, label) in items {
             let cw = if matches!(key.as_str(), "Ⓐ" | "Ⓑ") {
                 h
             } else {
@@ -843,6 +847,9 @@ impl Card<'_, '_> {
             if x + w > footer.x + footer.w {
                 x = footer.x;
                 y += h + 4.0;
+            }
+            if y + h > bottom {
+                return;
             }
             self.keycap(s, &key, Rect::new(x, y, cw, h));
             self.text(
@@ -858,6 +865,11 @@ impl Card<'_, '_> {
         }
         let device = self.words.device(&self.metrics.state, &self.metrics.lay);
         let line = Lines::new(self.measure, &device, Face::Sans, self.ty.note, footer.w);
-        line.draw(s, footer.x, y + h + 4.0, HELP, 1.0, false);
+        if has_hints {
+            y += h + 4.0;
+        }
+        if y + line.height() <= bottom {
+            line.draw(s, footer.x, y, HELP, 1.0, false);
+        }
     }
 }

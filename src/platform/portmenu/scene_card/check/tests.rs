@@ -304,7 +304,6 @@ fn settings_fixture_with_margin(
     density: f32,
 ) -> Rig {
     let mut s = Settings::default();
-    s.scene_ui = true;
     s.set_from(crate::settings::Origin::Cli, "language", lang)
         .unwrap();
     s.set_from(crate::settings::Origin::Cli, "screen_margin", margin)
@@ -582,7 +581,6 @@ fn settings_picture_pointer_edit_redraws_after_the_app_applies_the_blit() {
     use crate::settings::{Group, Origin};
 
     let mut config = Settings::default();
-    config.scene_ui = true;
     let mut r = Rig::new(&config, (1920, 1080), SafeArea::default(), &Shot::default());
     let picture = r
         .model
