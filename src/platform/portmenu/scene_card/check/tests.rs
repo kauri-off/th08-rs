@@ -291,9 +291,22 @@ fn settings_rig(lang: &str) -> Rig {
 }
 
 fn settings_fixture(lang: &str, size: (u32, u32), overlay: bool) -> Rig {
+    settings_fixture_with_margin(lang, size, overlay, "0", SafeArea::default())
+}
+
+#[expect(clippy::cast_sign_loss, reason = "margin and density are positive")]
+fn settings_fixture_with_margin(
+    lang: &str,
+    size: (u32, u32),
+    overlay: bool,
+    margin: &str,
+    insets: SafeArea,
+) -> Rig {
     let mut s = Settings::default();
     s.scene_ui = true;
     s.set_from(crate::settings::Origin::Cli, "language", lang)
+        .unwrap();
+    s.set_from(crate::settings::Origin::Cli, "screen_margin", margin)
         .unwrap();
     let shot = Shot {
         touch: overlay,
@@ -301,7 +314,14 @@ fn settings_fixture(lang: &str, size: (u32, u32), overlay: bool) -> Rig {
         settings: Some(usize::from(overlay)),
         ..Shot::default()
     };
-    let mut r = Rig::new(&s, size, SafeArea::default(), &shot);
+    let px = (f64::from(s.screen_margin) * f64::from(shot.density)).round() as u32;
+    let safe = SafeArea {
+        left: insets.left + px,
+        top: insets.top + px,
+        right: insets.right + px,
+        bottom: insets.bottom + px,
+    };
+    let mut r = Rig::new(&s, size, safe, &shot);
     r.lay = window_layout(r.safe, size, shot.density, true, s.blit.integer);
     r.model.set_context(r.state().context(&r.lay));
     r.model.apply(Input::Pointer { touch: true });
@@ -612,15 +632,16 @@ fn settings_resize_reveals_key_focus_and_preserves_touch_scroll() {
     use crate::menu_model::{Cursor, Target};
     use crate::platform::portmenu::SceneCard;
 
-    for (size, modality) in [
-        ((1920, 720), Modality::Keys),
-        ((1920, 720), Modality::Touch),
-        ((720, 480), Modality::Keys),
-        ((720, 480), Modality::Touch),
+    for (size, modality, margin) in [
+        ((1920, 720), Modality::Keys, "0"),
+        ((1920, 720), Modality::Touch, "0"),
+        ((720, 480), Modality::Keys, "0"),
+        ((720, 480), Modality::Touch, "0"),
+        ((720, 480), Modality::Keys, "16"),
+        ((720, 480), Modality::Touch, "16"),
     ] {
-        let mut r = settings_rig("en");
-        r.size = (1920, 1920);
-        r.lay = window_layout(r.safe, r.size, 2.75, true, false);
+        let mut r =
+            settings_fixture_with_margin("en", (1920, 1920), true, margin, SafeArea::default());
         let row = r.model.keys().len();
         let tag = settings::row_tag(row);
         r.model.apply(Input::Tap(Target::Row(row)));
@@ -646,7 +667,11 @@ fn settings_resize_reveals_key_focus_and_preserves_touch_scroll() {
         ));
         assert!(!r.model.moved());
         let shrunk = r.settings_frame(0.0);
-        check_settings_hits(&r, &shrunk, &format!("{size:?}, {modality:?}"));
+        check_settings_hits(
+            &r,
+            &shrunk,
+            &format!("{size:?}, {modality:?}, margin={margin}"),
+        );
         assert_eq!(r.model.cursor(), Cursor::Row(row));
         if modality == Modality::Keys {
             assert!(r.model.scroll() > 0.0);
@@ -683,6 +708,122 @@ fn settings_compact_landscape_keeps_tabs_and_rows_on_screen() {
 }
 
 #[test]
+fn settings_public_margin_reserves_space_for_rows() {
+    use crate::menu_model::Target;
+    use crate::settings::Group;
+
+    let size = (720, 480);
+    for (insets, safe) in [
+        (SafeArea::default(), [44.0, 44.0, 632.0, 392.0]),
+        (
+            SafeArea {
+                left: 34,
+                top: 9,
+                right: 7,
+                bottom: 18,
+            },
+            [78.0, 53.0, 591.0, 365.0],
+        ),
+        (
+            SafeArea {
+                left: 7,
+                top: 18,
+                right: 34,
+                bottom: 9,
+            },
+            [51.0, 62.0, 591.0, 365.0],
+        ),
+    ] {
+        for lang in ["en", "ru", "ja"] {
+            for overlay in [true, false] {
+                let mut r = settings_fixture_with_margin(lang, size, overlay, "16", insets);
+                assert_eq!(r.safe.rect(size.0, size.1), safe);
+                let groups = r.model.tabs();
+                let count = groups.len();
+                let initial = r.model.tab();
+                let case = format!("{size:?}, margin=16, {insets:?}, {lang}, overlay={overlay}");
+                for next in [true, false] {
+                    for _ in &groups {
+                        let scene = r.settings_frame(0.0);
+                        check_settings_hits(&r, &scene, &case);
+                        let tab = r.model.tab();
+                        let prev = (tab + count - 1) % count;
+                        let following = (tab + 1) % count;
+                        let buttons: Vec<_> = scene
+                            .hits
+                            .iter()
+                            .filter_map(|hit| settings::tab_index(hit.tag).map(|tab| (tab, hit)))
+                            .collect();
+                        assert_eq!(buttons.len(), 2, "{case}, tab {tab}");
+                        assert_eq!(buttons[0].0, Target::Tab(prev), "{case}");
+                        assert_eq!(buttons[1].0, Target::Tab(following), "{case}");
+                        let left = buttons[0].1.rect;
+                        let right = buttons[1].1.rect;
+                        assert!(
+                            left.x < right.x && (left.y - right.y).abs() < 0.01,
+                            "{case}"
+                        );
+                        let lang = r.model.store.lang();
+                        let label = match groups[tab] {
+                            Group::Display => crate::i18n::ui(lang, "settings_picture"),
+                            Group::Accessibility => crate::i18n::ui(lang, "settings_advanced"),
+                            group => crate::i18n::group_title(lang, group),
+                        };
+                        assert!(
+                            scene.cmds.iter().any(|cmd| matches!(cmd, Cmd::Text(text)
+                            if text.text == label && text.x >= left.x + left.w - 0.01
+                                && text.x < right.x && text.baseline < left.y + left.h)),
+                            "{case}, {label}"
+                        );
+                        let (i, dest) = if next { (1, following) } else { (0, prev) };
+                        r.tap(buttons[i].1.tag);
+                        assert_eq!(r.model.tab(), dest, "{case}");
+                        if next {
+                            check_touch_and_key_rows(&mut r, &format!("{case}, tab {dest}"));
+                        }
+                    }
+                    assert_eq!(r.model.tab(), initial, "{case}");
+                }
+                r.tap(settings::BACK);
+                assert_eq!(r.model.page(), Page::Card, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_extreme_insets_keep_hits_safe() {
+    for size in [(720, 340), (720, 200), (300, 480), (80, 80)] {
+        let mut r = settings_fixture_with_margin("en", size, true, "16", SafeArea::default());
+        let scene = r.settings_frame(0.0);
+        let [x, y, w, h] = r.safe.rect(size.0, size.1).map(|v| v / scene.scale);
+        let safe = Rect::new(x, y, w, h);
+        let tap = 48.0 * r.lay.density / scene.scale;
+        for (i, hit) in scene.hits.iter().enumerate() {
+            assert!(inside(hit.rect, safe), "{size:?}, {hit:?}, {safe:?}");
+            if hit.tag == settings::LIST {
+                continue;
+            }
+            assert!(
+                scene.hits[..i]
+                    .iter()
+                    .all(|other| other.tag == settings::LIST || !overlap(hit.rect, other.rect)),
+                "{size:?}, {hit:?}"
+            );
+            if settings::row_index(hit.tag).is_some() {
+                assert!(h >= 2.0 * tap, "{size:?}, {hit:?}");
+                assert_eq!(hit.tag & 0xff, 0, "{size:?}, {hit:?}");
+            }
+        }
+        assert_eq!(
+            scene.hits.iter().any(|hit| hit.tag == settings::BACK),
+            w >= tap && h >= tap,
+            "{size:?}"
+        );
+    }
+}
+
+#[test]
 fn settings_compact_portrait_keeps_full_size_stepper_targets() {
     check_touch_settings((432, 1200), SafeArea::default());
     check_touch_settings(
@@ -709,7 +850,7 @@ fn check_touch_settings(size: (u32, u32), safe: SafeArea) {
                 let tag = check_touch_tabs(&mut r, tab, &case);
                 r.tap(tag);
                 assert_eq!(r.model.tab(), tab, "{case}");
-                check_touch_and_key_rows(&mut r, tag, &case);
+                check_touch_and_key_rows(&mut r, &case);
             }
         }
     }
@@ -817,7 +958,7 @@ fn settings_viewport(scene: &Scene) -> Rect {
         .rect
 }
 
-fn check_touch_and_key_rows(r: &mut Rig, tab: u32, case: &str) {
+fn check_touch_and_key_rows(r: &mut Rig, case: &str) {
     use crate::menu_model::Cursor;
 
     let last = r.model.keys().len();
@@ -842,8 +983,10 @@ fn check_touch_and_key_rows(r: &mut Rig, tab: u32, case: &str) {
         assert_eq!(r.model.cursor(), Cursor::Row(row), "{case}");
     }
     assert!(r.model.armed());
-    r.tap(tab);
-    r.model.apply(Input::Nav(Nav::Down));
+    r.model.apply(Input::Nav(Nav::Up));
+    for _ in 0..last {
+        r.model.apply(Input::Nav(Nav::Up));
+    }
     for row in 0..=last {
         let scene = r.settings_frame(0.0);
         assert_eq!(r.model.cursor(), Cursor::Row(row), "{case}");

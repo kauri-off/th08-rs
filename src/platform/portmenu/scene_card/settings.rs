@@ -17,6 +17,10 @@ pub(super) fn row_tag(index: usize) -> u32 {
     ROWS + (u32::try_from(index).unwrap_or_default() << 8)
 }
 
+fn tab_tag(index: usize) -> u32 {
+    TABS + (u32::try_from(index).unwrap_or_default() << 8)
+}
+
 pub(super) fn row_index(tag: u32) -> Option<usize> {
     (ROWS..TABS)
         .contains(&tag)
@@ -36,6 +40,12 @@ struct SettingRow {
     stacked: bool,
 }
 
+struct SteppedTabs {
+    band: Rect,
+    label: &'static str,
+    count: usize,
+}
+
 pub(in crate::platform::portmenu) struct SettingsLayout {
     safe: Rect,
     panel: Rect,
@@ -44,6 +54,7 @@ pub(in crate::platform::portmenu) struct SettingsLayout {
     text: Strip,
     back: Rect,
     tabs: Vec<(Rect, Lines)>,
+    stepped_tabs: Option<SteppedTabs>,
     rows: Vec<SettingRow>,
     pub(in crate::platform::portmenu) geometry: ListGeometry,
     heading: bool,
@@ -88,7 +99,7 @@ impl SettingsLayout {
         };
         let pad = if split { 44.0f32 } else { 28.0 }.min(w * 0.09);
         let pad = if lay.touch {
-            pad.min(((w - ty.tap * 3.0) * 0.5).max(6.0))
+            pad.min(((w - ty.tap * 3.0) * 0.5).max(0.0))
         } else {
             pad
         };
@@ -167,21 +178,46 @@ impl SettingsLayout {
             tab_y + labels.len().div_ceil(columns) as f32 * tab_h + 8.0
         };
         let row_line = measure.line(Face::Serif, row_size).height;
-        let compact = lay.touch && !split && bottom - list_y < ty.tap + row_line * 2.0 + 8.0;
-        let (p, text, back, tabs, list_y) = if compact {
-            let text = strip(x);
+        let row_need = |tops: &[f32]| tops.windows(2).map(|t| t[1] - t[0]).fold(ty.tap, f32::max);
+        let full = !lay.touch || split || bottom - list_y >= ty.tap + row_line * 2.0 + 8.0;
+        let full_rows = full
+            .then(|| Self::layout_rows(model, lay, split, text.w, row_size, false, measure))
+            .filter(|(_, tops)| !lay.touch || split || bottom - list_y >= row_need(tops));
+        let compact = full_rows.is_none();
+        let (p, text) = if compact { (x, strip(x)) } else { (p, text) };
+        let (rows, tops) = full_rows.unwrap_or_else(|| {
+            Self::layout_rows(model, lay, split, text.w, row_size, true, measure)
+        });
+        let row_need = row_need(&tops);
+        let (back, tabs, list_y, stepped_tabs) = if compact {
             let back_label = format!("‹ {}", i18n::ui(lang, "paused_title"));
-            let labels = labels.iter().copied().chain([back_label.as_str()]);
-            let (back, tabs, end) =
-                Self::compact_tabs(labels, text, top, ty.tap, min_size, measure);
-            (x, text, back, tabs, end)
+            let (back, tabs, end) = Self::compact_tabs(
+                labels.iter().copied().chain([back_label.as_str()]),
+                text,
+                top,
+                ty.tap,
+                min_size,
+                measure,
+            );
+            if bottom - end >= row_need && text.w + 0.01 >= ty.tap {
+                (back, tabs, end, None)
+            } else {
+                let head_h = ty.tap.min(h);
+                let back_w = ty.tap.min(text.w);
+                let band = Rect::new(text.x, top, text.w - back_w, head_h);
+                let back = Rect::new(band.x + band.w, top, back_w, head_h);
+                let stepped = labels.get(model.tab()).map(|&label| SteppedTabs {
+                    band,
+                    label,
+                    count: labels.len(),
+                });
+                (back, Vec::new(), top + head_h, stepped)
+            }
         } else {
-            (p, text, back, tabs, list_y)
+            (back, tabs, list_y, None)
         };
         let panel = Rect::new(p, 0.0, size.0 as f32 / u - p, size.1 as f32 / u);
         let rail = split.then(|| Rect::new(0.0, 0.0, fx, panel.h));
-        let (rows, tops) = Self::layout_rows(model, lay, split, text.w, row_size, compact, measure);
-        let row_need = tops.windows(2).map(|t| t[1] - t[0]).fold(ty.tap, f32::max);
         let footer_line = measure.line(Face::Sans, help_size).height;
         let (height, footer) = Self::list_height(
             (bottom - list_y).max(0.0),
@@ -203,6 +239,7 @@ impl SettingsLayout {
             text,
             back,
             tabs,
+            stepped_tabs,
             rows,
             geometry: ListGeometry { tops, height },
             heading: !split && !compact,
@@ -499,8 +536,11 @@ impl SettingsLayout {
             Align::Left,
         );
         scene.hit(self.back, BACK);
+        if let Some(tabs) = &self.stepped_tabs {
+            tabs.draw(scene, card);
+        }
         for (i, (r, label)) in std::mem::take(&mut self.tabs).into_iter().enumerate() {
-            let code = TABS + (u32::try_from(i).unwrap_or_default() << 8);
+            let code = tab_tag(i);
             let selected = i == model.tab();
             card.marker(
                 scene,
@@ -616,7 +656,7 @@ impl SettingsLayout {
                 let band = Rect::new(self.list.x, top, rows_clip.w, h);
                 let keyed = model.bar() && model.cursor() == Cursor::Row(i);
                 let hover = model.hovered() == Some(Hit::Row(i));
-                let active = visible + 0.01 >= card.ty.tap;
+                let active = visible + 0.01 >= card.ty.tap && band.w + 0.01 >= card.ty.tap;
                 if active {
                     card.marker(s, band, keyed, false, hover, card.pressed(code), opacity);
                 }
@@ -643,19 +683,17 @@ impl SettingsLayout {
                         opacity,
                         true,
                     );
-                    card.control(
-                        s,
-                        code,
-                        row.value,
-                        Rect::new(
-                            self.text.x + row.value_x,
-                            cy,
-                            self.text.w - row.value_x,
-                            top + h - cy,
-                        ),
-                        opacity,
-                        active,
-                    );
+                    let width = self.text.w - row.value_x;
+                    if !card.metrics.lay.touch || width >= row.value.cell * 2.0 + 1.0 {
+                        card.control(
+                            s,
+                            code,
+                            row.value,
+                            Rect::new(self.text.x + row.value_x, cy, width, top + h - cy),
+                            opacity,
+                            active,
+                        );
+                    }
                 } else {
                     s.rect(self.text.at(top + 3.0, 1.0), RULE.fade(opacity));
                     let word = card.words.ui(if model.armed() {
@@ -699,6 +737,56 @@ impl SettingsLayout {
                 }
             }
         });
+    }
+}
+
+impl SteppedTabs {
+    fn draw(&self, scene: &mut Scene, card: &Card<'_, '_>) {
+        let band = self.band;
+        let tap = card.ty.tap;
+        let selected = card.model.tab();
+        let buttons = self.count > 1 && band.w >= tap * 2.0;
+        let label = if buttons {
+            for (x, dir, tab) in [
+                (band.x, Dir::Left, (selected + self.count - 1) % self.count),
+                (
+                    band.x + band.w - tap,
+                    Dir::Right,
+                    (selected + 1) % self.count,
+                ),
+            ] {
+                let r = Rect::new(x, band.y, tap, band.h);
+                let code = tab_tag(tab);
+                scene.rect(r, CELL);
+                card.marker(scene, r, false, false, false, card.pressed(code), 1.0);
+                let size = band.h.min(16.0);
+                scene.arrow(Arrow {
+                    x: r.x + (r.w - size) * 0.5,
+                    y: r.y + (r.h - size) * 0.5,
+                    size,
+                    dir,
+                    color: ACCENT,
+                    ring: Some(Ring::BLACK_1PX),
+                });
+                scene.hit(r, code);
+            }
+            Rect::new(band.x + tap, band.y, band.w - tap * 2.0, band.h)
+        } else {
+            band
+        };
+        if label.w > 0.0 {
+            let focused = card.model.bar() && card.model.cursor() == Cursor::Tabs;
+            card.marker(scene, label, focused, false, false, false, 1.0);
+            card.text(
+                scene,
+                self.label,
+                label,
+                Face::Serif,
+                card.metrics.lay.font(22.0, 13.0),
+                HI,
+                Align::Center,
+            );
+        }
     }
 }
 
