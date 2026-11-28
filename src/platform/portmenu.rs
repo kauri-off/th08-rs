@@ -1,4 +1,4 @@
-//! Port menu (F1 / Android Back / pad Select / resume from the background): the pause card in the right pillar (16:9), over the playfield (4:3) or in the phone's side bars, and the tabbed settings page, painted with egui over the held game's last frame.
+//! In-game pause menu, settings and touch layout editor over the held game frame.
 
 #[cfg(all(feature = "ui-check", not(target_arch = "wasm32")))]
 pub use scene_card::check as scene_check;
@@ -18,7 +18,8 @@ use crate::settings::Settings;
 use crate::theme::{self, Ctl, CtlOut, CtlStyle, Edge};
 use egui::{Id, LayerId, Order, Painter, Pos2, Rect, Sense, Ui, pos2, vec2};
 use th08_render::gfx::{BlitOptions, Gfx, OverlayTarget, SafeArea};
-use winit::event::{ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
+use winit::dpi::PhysicalPosition;
+use winit::event::{ElementState, WindowEvent};
 use winit::keyboard::{KeyCode, NativeKeyCode, PhysicalKey};
 use winit::window::Window;
 
@@ -99,7 +100,7 @@ pub struct Layout {
     // The window's scale factor (Android: dp → px).
     pub density: f32,
     pub touch: bool,
-    // The layout editor's px per point (`theme::ppp`).
+    // The layout editor's px per point.
     pub edit_ppp: f32,
 }
 
@@ -244,6 +245,7 @@ pub struct PortMenu {
     touch: Option<TouchConfig>,
     edit: Option<TouchEdit>,
     saved: Option<TouchLayout>,
+    mouse: Option<PhysicalPosition<f64>>,
     // Key / pad presses since the last pass.
     navs: Vec<Nav>,
     mods: winit::keyboard::ModifiersState,
@@ -274,8 +276,6 @@ struct SceneCard {
     scroll_frame: Option<web_time::Instant>,
     #[cfg(all(target_os = "android", debug_assertions))]
     scroll_trace: Option<(usize, u32, &'static str)>,
-    buttons: Vec<MouseButton>,
-    touches: Vec<Touch>,
 }
 
 impl SceneCard {
@@ -348,62 +348,6 @@ impl SceneCard {
             self.scroll_trace = None;
         }
     }
-
-    fn accepts_pointer(&mut self, ev: &WindowEvent, view: (MenuRenderer, Shown)) -> bool {
-        if self.unfocused || self.input_view != Some(view) {
-            return false;
-        }
-        match ev {
-            WindowEvent::MouseInput { state, button, .. } => {
-                if self.pointer.mouse().is_none() || !self.touches.is_empty() {
-                    return false;
-                }
-                let owner = self.buttons.iter().position(|b| b == button);
-                match (state, owner) {
-                    (ElementState::Pressed, None) => self.buttons.push(*button),
-                    (ElementState::Released, Some(i)) => {
-                        self.buttons.swap_remove(i);
-                    }
-                    _ => return false,
-                }
-                true
-            }
-            WindowEvent::MouseWheel { .. } => {
-                self.pointer.mouse().is_some() && self.touches.is_empty()
-            }
-            WindowEvent::Touch(t) => {
-                let at = self
-                    .touches
-                    .iter()
-                    .position(|o| o.id == t.id && o.device_id == t.device_id);
-                match (t.phase, at) {
-                    (TouchPhase::Started, None)
-                        if self.buttons.is_empty()
-                            && (view.0 == MenuRenderer::Egui || self.touches.is_empty()) =>
-                    {
-                        self.touches.push(*t);
-                    }
-                    (TouchPhase::Moved, Some(i)) => self.touches[i] = *t,
-                    (TouchPhase::Ended | TouchPhase::Cancelled, Some(i)) => {
-                        self.touches.remove(i);
-                    }
-                    _ => return false,
-                }
-                true
-            }
-            WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. } => {
-                self.touches.is_empty()
-            }
-            _ => true,
-        }
-    }
-}
-
-fn cursor_move(position: winit::dpi::PhysicalPosition<f64>) -> WindowEvent {
-    WindowEvent::CursorMoved {
-        device_id: winit::event::DeviceId::dummy(),
-        position,
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,9 +359,7 @@ enum MenuRenderer {
 
 impl MenuRenderer {
     fn select(editing: bool, scene: bool, slint: bool) -> Self {
-        if editing {
-            Self::Egui
-        } else if scene {
+        if editing || scene {
             Self::Scene
         } else if slint {
             Self::Slint
@@ -445,15 +387,17 @@ fn prepare_frame(
     menu: &mut MenuModel,
     navs: &mut Vec<Nav>,
     scene: Option<&mut SceneCard>,
-    editing: bool,
     slint: bool,
 ) -> (MenuRenderer, Vec<Effect>) {
     let screen = Shown::current(menu, false);
     let navigating = !navs.is_empty();
+    if navigating && scene.is_some() {
+        menu.cancel_drag();
+    }
     let effects = apply_navs(menu, navs);
-    let renderer = MenuRenderer::select(editing, scene.is_some(), slint);
+    let renderer = MenuRenderer::select(false, scene.is_some(), slint);
     if let Some(card) = scene {
-        if renderer == MenuRenderer::Scene && screen == Shown::current(menu, false) {
+        if screen == Shown::current(menu, false) {
             if navigating {
                 card.pointer.cancel();
             }
@@ -549,6 +493,7 @@ impl PortMenu {
             touch,
             edit: None,
             saved: None,
+            mouse: None,
             navs: Vec::new(),
             mods: winit::keyboard::ModifiersState::empty(),
             axes: [0; 2],
@@ -566,22 +511,24 @@ impl PortMenu {
     // The one place the menu asks for a frame; the event loop calls it after each batch of events and passes.
     pub fn request_frames(&mut self, window: &Window, blit: BlitOptions) {
         let scene = self.scene_active();
-        let slint = self.use_slint && self.edit.is_none() && !scene;
+        let slint = self.use_slint && !scene;
         let pressed = self.scene.as_ref().and_then(|s| s.pointer.pressed());
-        let view_key = if scene {
+        let view_key = if self.edit.is_some() {
+            1 << 62
+        } else if scene {
             1 << 63 | pressed.map_or(0, |tag| u64::from(tag) + 1)
         } else {
-            u64::from(self.zoom.to_bits()) << 2
-                | u64::from(self.edit.is_some()) << 1
-                | u64::from(self.use_slint)
+            u64::from(self.zoom.to_bits()) << 2 | u64::from(self.use_slint)
         };
         self.menu.set_view_key(view_key);
         let view = slint && self.slint.as_ref().is_some_and(|m| m.adapter().is_dirty());
-        let held = scene
-            && self
-                .scene
+        let held = if let Some(edit) = &self.edit {
+            edit.blit_needs_frame(blit)
+        } else {
+            self.scene
                 .as_ref()
-                .is_some_and(|s| s.blit_needs_frame(blit));
+                .is_some_and(|s| s.blit_needs_frame(blit))
+        };
         if self.menu.take_frame() | view | held | std::mem::take(&mut self.retry) {
             window.request_redraw();
         }
@@ -602,63 +549,13 @@ impl PortMenu {
         )
     }
 
-    fn sync_pointer_view(&mut self, window: &Window) {
+    fn sync_pointer_view(&mut self) {
         let view = self.input_view();
-        if self
-            .scene
-            .as_ref()
-            .and_then(|card| card.input_view)
-            .is_some_and(|old| old != view)
+        if let Some(card) = &mut self.scene
+            && card.input_view.is_some_and(|old| old != view)
         {
-            self.cancel_pointer(window);
-        }
-    }
-
-    fn cancel_pointer(&mut self, window: &Window) {
-        let Some(card) = &mut self.scene else {
-            return;
-        };
-        let view = card.input_view.take();
-        self.menu.cancel_drag();
-        card.buttons.clear();
-        let touches = std::mem::take(&mut card.touches);
-        match view.map(|(renderer, _)| renderer) {
-            Some(MenuRenderer::Scene) => card.pointer.cancel(),
-            Some(MenuRenderer::Slint) => {
-                if let Some(slint) = &mut self.slint {
-                    slint.cancel_pointer();
-                }
-            }
-            Some(MenuRenderer::Egui) => {
-                for mut touch in touches {
-                    touch.phase = TouchPhase::Cancelled;
-                    let _ = self
-                        .state
-                        .on_window_event(window, &WindowEvent::Touch(touch));
-                }
-                self.state
-                    .egui_input_mut()
-                    .events
-                    .retain_mut(|ev| match ev {
-                        egui::Event::Touch { phase, .. } => {
-                            *phase = egui::TouchPhase::Cancel;
-                            true
-                        }
-                        egui::Event::PointerButton { .. }
-                        | egui::Event::PointerMoved(_)
-                        | egui::Event::PointerGone
-                        | egui::Event::MouseMoved(_)
-                        | egui::Event::MouseWheel { .. }
-                        | egui::Event::Zoom(_)
-                        | egui::Event::Rotate(_)
-                        | egui::Event::MiddleClickPaste { .. } => false,
-                        _ => true,
-                    });
-                self.ctx
-                    .input_mut(|i| i.pointer = egui::PointerState::default());
-                self.ctx.stop_dragging();
-            }
-            None => {}
+            card.input_view = None;
+            card.invalidate(&mut self.menu);
         }
     }
 
@@ -733,9 +630,37 @@ impl PortMenu {
         if let WindowEvent::ModifiersChanged(m) = ev {
             self.mods = m.state();
         }
-        if self.edit.is_none()
-            && let WindowEvent::KeyboardInput { event, .. } = ev
-        {
+        match ev {
+            WindowEvent::CursorMoved { position, .. } => self.mouse = Some(*position),
+            WindowEvent::CursorLeft { .. } => self.mouse = None,
+            _ => {}
+        }
+        if let Some(edit) = &mut self.edit {
+            let mouse = if let Some(card) = &mut self.scene {
+                card.pointer.event(ev, None, &mut self.menu);
+                if let WindowEvent::Focused(focused) = ev {
+                    card.unfocused = !focused;
+                }
+                card.pointer.mouse()
+            } else {
+                self.mouse
+            };
+            if matches!(
+                ev,
+                WindowEvent::Focused(_)
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                let _ = self.state.on_window_event(window, ev);
+            }
+            let (redraw, done) =
+                edit.on_event(ev, mouse.map(|p| p.cast::<f32>().into()), self.mods);
+            if let Some(done) = done {
+                self.finish_edit(done);
+            }
+            return redraw;
+        }
+        if let WindowEvent::KeyboardInput { event, .. } = ev {
             let n = match event.physical_key {
                 PhysicalKey::Code(k) => Nav::of_key(k, self.mods.shift_key()),
                 PhysicalKey::Unidentified(NativeKeyCode::Android(c)) => {
@@ -753,92 +678,37 @@ impl PortMenu {
             }
         }
         if self.scene.is_some() {
-            return self.scene_menu_event(window, ev);
+            return self.scene_menu_event(ev);
         }
         self.settings_event(window, ev)
     }
 
-    fn scene_menu_event(&mut self, window: &Window, ev: &WindowEvent) -> bool {
-        self.sync_pointer_view(window);
-        if let WindowEvent::Focused(focused) = ev {
-            if !focused {
-                let view = self.scene.as_ref().and_then(|card| card.input_view);
-                self.cancel_pointer(window);
-                if let Some(card) = &mut self.scene {
-                    card.input_view = view;
-                }
-            }
-            let card = self.scene.as_mut().expect("Scene menu");
-            card.unfocused = !focused;
-            card.on_event(ev, &mut self.menu);
-            let _ = self.state.on_window_event(window, ev);
-            return true;
-        }
-
+    fn scene_menu_event(&mut self, ev: &WindowEvent) -> bool {
+        self.sync_pointer_view();
         let view = self.input_view();
         let card = self.scene.as_mut().expect("Scene menu");
-        if matches!(
-            ev,
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
-        ) {
-            card.invalidate(&mut self.menu);
-            self.cancel_pointer(window);
-            let _ = self.state.on_window_event(window, ev);
-            return true;
-        }
-        if view.0 == MenuRenderer::Scene
-            && !card.unfocused
-            && self.navs.is_empty()
-            && card.input_view == Some(view)
-        {
-            return card.on_event(ev, &mut self.menu);
-        }
-        card.pointer.event(ev, None, &mut self.menu);
-        if view.0 == MenuRenderer::Scene {
-            return false;
-        }
-        let mouse_edge = matches!(
-            ev,
-            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
-        );
-        if mouse_edge
-            || matches!(
-                ev,
-                WindowEvent::Touch(_)
-                    | WindowEvent::CursorMoved { .. }
-                    | WindowEvent::CursorLeft { .. }
-                    | WindowEvent::PinchGesture { .. }
-                    | WindowEvent::RotationGesture { .. }
-            )
-        {
-            if !self.navs.is_empty() || !card.accepts_pointer(ev, view) {
-                return false;
+        match ev {
+            WindowEvent::Focused(focused) => {
+                card.unfocused = !focused;
+                card.on_event(ev, &mut self.menu);
+                true
             }
-            if view.0 == MenuRenderer::Egui
-                && matches!(ev, WindowEvent::Touch(t) if t.phase == TouchPhase::Cancelled)
-            {
-                let _ = self.state.on_window_event(window, ev);
-                self.cancel_pointer(window);
-                return true;
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                card.input_view = None;
+                card.on_event(ev, &mut self.menu)
             }
-            if matches!(ev, WindowEvent::CursorLeft { .. }) && !card.buttons.is_empty() {
-                self.cancel_pointer(window);
-                return true;
+            _ if !card.unfocused && self.navs.is_empty() && card.input_view == Some(view) => {
+                card.on_event(ev, &mut self.menu)
             }
-            if mouse_edge && let Some(position) = card.pointer.mouse() {
-                if view.0 == MenuRenderer::Egui {
-                    let _ = self.state.on_window_event(window, &cursor_move(position));
-                } else if let Some(slint) = &mut self.slint {
-                    slint.set_mouse(position);
-                }
+            _ => {
+                card.pointer.event(ev, None, &mut self.menu);
+                false
             }
         }
-        self.settings_event(window, ev)
     }
 
     fn settings_event(&mut self, window: &Window, ev: &WindowEvent) -> bool {
         if self.use_slint
-            && self.edit.is_none()
             && let Some(m) = &mut self.slint
         {
             let Some(kind) = m.on_event(ev) else {
@@ -854,7 +724,7 @@ impl PortMenu {
 
     // One pass: the game frame (left of the pillar when docked), the card or settings page.
     pub fn redraw(&mut self, window: &Window, gfx: &mut Gfx) -> Option<Action> {
-        self.sync_pointer_view(window);
+        self.sync_pointer_view();
         let size = window.inner_size();
         gfx.resize(size.width, size.height);
         let (w, h) = gfx.surface_size();
@@ -881,26 +751,28 @@ impl PortMenu {
         {
             slint.page.read_pointer(&mut self.menu);
         }
-        if !self.navs.is_empty() {
-            self.cancel_pointer(window);
-        }
         let (renderer, todo) = prepare_frame(
             &mut self.menu,
             &mut self.navs,
             self.scene.as_mut(),
-            self.edit.is_some(),
             self.use_slint,
         );
         let scroll_moved = todo.contains(&Effect::ScrollMoved);
         if let Some(action) = self.run_dos(todo, gfx) {
             return Some(action);
         }
-        if renderer == MenuRenderer::Scene && self.edit.is_none() {
+        self.sync_pointer_view();
+        if self.edit.is_some() {
+            self.record_input_view(self.input_view());
+            self.redraw_editor(gfx, lay, window.scale_factor());
+            return None;
+        }
+        if renderer == MenuRenderer::Scene {
             self.record_input_view(self.input_view());
             self.redraw_scene(gfx, lay);
             return None;
         }
-        if renderer == MenuRenderer::Slint && self.edit.is_none() {
+        if renderer == MenuRenderer::Slint {
             let pass = crate::slintui::host::pass_begin();
             if let Some(at) = self.opened_at.take() {
                 log::info!(
@@ -909,7 +781,12 @@ impl PortMenu {
                 );
             }
             if self.ensure_slint(gfx) {
-                self.record_input_view(self.input_view());
+                if self.shown == Some(Shown::Layout)
+                    && let Some(mouse) = self.mouse
+                    && let Some(slint) = &mut self.slint
+                {
+                    slint.set_mouse(mouse);
+                }
                 let (screen, act) = if self.menu.page() == Page::Settings {
                     ("settings", self.redraw_slint(gfx, lay, scroll_moved))
                 } else {
@@ -919,7 +796,7 @@ impl PortMenu {
                 return act;
             }
         }
-        self.redraw_egui(window, gfx, lay, s, (w, h))
+        self.redraw_egui(window, gfx, lay, s)
     }
 
     fn redraw_egui(
@@ -928,32 +805,26 @@ impl PortMenu {
         gfx: &mut Gfx,
         lay: Layout,
         s: SafeArea,
-        (w, h): (u32, u32),
     ) -> Option<Action> {
-        let ppp = if self.edit.is_some() {
-            lay.edit_ppp
-        } else {
-            lay.ppp
-        };
+        let ppp = lay.ppp;
         let z = ppp / window.scale_factor() as f32;
         self.zoom = z;
         self.ctx.set_zoom_factor(z);
-        let showing = Shown::current(&self.menu, self.edit.is_some());
-        let entering = self.record_input_view((MenuRenderer::Egui, showing));
-        if entering && let Some(card) = &self.scene {
-            let ev = card.pointer.mouse().map_or(
-                WindowEvent::CursorLeft {
-                    device_id: winit::event::DeviceId::dummy(),
-                },
-                cursor_move,
-            );
-            let _ = self.state.on_window_event(window, &ev);
+        let showing = Shown::current(&self.menu, false);
+        if self.shown == Some(Shown::Layout) {
+            let device_id = winit::event::DeviceId::dummy();
+            let cursor = self
+                .mouse
+                .map_or(WindowEvent::CursorLeft { device_id }, |position| {
+                    WindowEvent::CursorMoved {
+                        device_id,
+                        position,
+                    }
+                });
+            let _ = self.state.on_window_event(window, &cursor);
         }
         let mut raw = self.state.take_egui_input(window);
         raw.safe_area_insets = Some(insets(s, ppp));
-        if let Some(e) = &mut self.edit {
-            e.set_window((w, h), window.scale_factor(), s);
-        }
         let hitboxes = super::hitbox::mode(gfx);
         let m = MenuState {
             pad: self.controller.as_deref(),
@@ -966,43 +837,13 @@ impl PortMenu {
             quit: self.quit_ok,
             stage: self.stage.as_ref(),
         };
-        let (menu, edit) = (&mut self.menu, &mut self.edit);
+        let menu = &mut self.menu;
         let mut todo = Vec::new();
-        let mut done = None;
-        let scene_input = self.scene.is_some();
         let mut out = self.ctx.run_pass(raw, |ctx| {
-            if scene_input {
-                ctx.input_mut(|i| {
-                    i.raw.events.retain(|ev| {
-                        !matches!(
-                            ev,
-                            egui::Event::Touch {
-                                phase: egui::TouchPhase::Cancel,
-                                ..
-                            }
-                        )
-                    });
-                });
-            }
-            if let Some(e) = edit {
-                done = e.ui(ctx, menu.store.lang(), lay.edit_ppp);
-            } else {
-                todo.extend(menu_ui(ctx, &m, menu, &lay));
-            }
+            todo.extend(menu_ui(ctx, &m, menu, &lay));
         });
         menu.set_moved(false);
         let act = self.run_dos(todo, gfx);
-        match done {
-            Some(EditOut::Save(l)) => {
-                if let Some(t) = &mut self.touch {
-                    t.layout = l.clone();
-                }
-                self.saved = Some(l);
-                self.edit = None;
-            }
-            Some(EditOut::Cancel) => self.edit = None,
-            None => {}
-        }
         self.state
             .handle_platform_output(window, std::mem::take(&mut out.platform_output));
         let delay = out
@@ -1022,9 +863,7 @@ impl PortMenu {
         self.generation = Some(gfx.generation());
         let (renderer, pending) = (&mut self.renderer, &mut self.pending);
         // The pillar narrows the frame's safe area for this present only; the game keeps its own.
-        if showing != Shown::Layout {
-            gfx.safe = lay.picture;
-        }
+        gfx.safe = lay.picture;
         let shown = gfx.present_last(|t, enc| paint(renderer, pending, &jobs, ppp, &t, enc));
         gfx.safe = s;
         if shown {
@@ -1065,6 +904,14 @@ impl PortMenu {
                     if let Some(t) = &self.touch {
                         if let Some(card) = &mut self.scene {
                             card.invalidate(&mut self.menu);
+                        } else if self.use_slint
+                            && let Some(slint) = &mut self.slint
+                        {
+                            slint.cancel_pointer();
+                        } else {
+                            self.ctx
+                                .input_mut(|i| i.pointer = egui::PointerState::default());
+                            self.ctx.stop_dragging();
                         }
                         self.edit = Some(TouchEdit::new(t.clone()));
                     }
@@ -1124,6 +971,32 @@ impl PortMenu {
             quit: self.quit_ok,
             stage: self.stage.as_ref(),
         }
+    }
+
+    fn finish_edit(&mut self, done: EditOut) {
+        if let EditOut::Save(layout) = done {
+            if let Some(touch) = &mut self.touch {
+                touch.layout = layout.clone();
+            }
+            self.saved = Some(layout);
+        }
+        self.edit = None;
+    }
+
+    fn redraw_editor(&mut self, gfx: &mut Gfx, lay: Layout, density: f64) {
+        self.repaint_at = None;
+        self.menu.set_moved(false);
+        let edit = self.edit.as_mut().expect("active editor");
+        edit.set_window(gfx.surface_size(), density, gfx.safe, lay.edit_ppp);
+        gfx.recover_if_lost();
+        let measure = gfx.scene_renderer().expect("Scene renderer").measure();
+        let scene = edit.scene(self.menu.store.lang(), measure);
+        let shown = gfx.present_scene(&scene);
+        if shown {
+            edit.presented(scene, gfx.blit_options);
+            self.note_shown(Shown::Layout, MenuRenderer::Scene);
+        }
+        self.retry = !shown;
     }
 
     fn redraw_scene(&mut self, gfx: &mut Gfx, lay: Layout) {
@@ -4635,21 +4508,24 @@ mod tests {
                 let mut scene = SceneCard::default();
                 menu.open_settings(0);
                 let mut queue = Vec::new();
-                let (renderer, _) =
-                    prepare_frame(&mut menu, &mut queue, Some(&mut scene), false, slint);
+                let (renderer, _) = prepare_frame(&mut menu, &mut queue, Some(&mut scene), slint);
                 assert_eq!(renderer, MenuRenderer::Scene);
-                assert_eq!(MenuRenderer::select(true, true, slint), MenuRenderer::Egui);
+                assert_eq!(MenuRenderer::select(true, true, slint), MenuRenderer::Scene);
+                assert_eq!(
+                    MenuRenderer::select(true, false, slint),
+                    MenuRenderer::Scene
+                );
 
                 queue.push(nav.unwrap());
                 let (renderer, effects) =
-                    prepare_frame(&mut menu, &mut queue, Some(&mut scene), false, slint);
+                    prepare_frame(&mut menu, &mut queue, Some(&mut scene), slint);
                 assert_eq!(renderer, MenuRenderer::Scene);
                 assert_eq!(Shown::current(&menu, false).name(), "card");
                 assert!(queue.is_empty());
                 assert!(!effects.contains(&Effect::Resume));
 
                 menu.open_settings(0);
-                let (renderer, _) = prepare_frame(&mut menu, &mut queue, None, false, slint);
+                let (renderer, _) = prepare_frame(&mut menu, &mut queue, None, slint);
                 assert_eq!(renderer, without_scene);
                 assert_eq!(menu.page(), Page::Settings);
             }

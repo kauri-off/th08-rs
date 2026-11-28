@@ -1,14 +1,15 @@
 //! Hitbox viewer: the collision shapes of the player, bullets, lasers and enemies, drawn after the blit.
 
-use super::overlay::Pass;
-use egui::{Color32, Pos2, Rect, Shape as EShape, Stroke, pos2};
+use super::overlay::circle;
 use th08_core::bullet::{Bullet, Laser, LaserFlags};
 use th08_core::drawlist::PLAYFIELD;
 use th08_core::enemy::{Enemy, EnemyFlags};
 use th08_core::game::Ctx;
 use th08_core::player::Player;
 use th08_core::world::World;
-use th08_render::gfx::{Gfx, Overlay, OverlayTarget};
+use th08_render::gfx::{Gfx, Overlay, OverlayLayout};
+use th08_ui::scene::{Color, Polygon, Rect, Ring, Scene};
+use th08_ui::text::Measure;
 use winit::keyboard::KeyCode;
 
 // Desktop key that cycles the mode in the game (never bindable, `keymap.rs`).
@@ -154,77 +155,68 @@ pub fn collect(w: &World, mode: Hitboxes, out: &mut Vec<Shape>) {
 }
 
 // Read-only overlay of the shapes `update` took from the World between frames.
+#[derive(Default)]
 pub struct HitboxOverlay {
     pub mode: Hitboxes,
     shapes: Vec<Shape>,
-    pass: Pass,
 }
 
-impl Default for HitboxOverlay {
-    fn default() -> Self {
-        Self {
-            mode: Hitboxes::default(),
-            shapes: Vec::new(),
-            pass: Pass::new(crate::i18n::Lang::En, None),
-        }
-    }
-}
-
-fn colours(k: Kind) -> (Color32, Color32) {
-    let c = |r, g, b, a| Color32::from_rgba_unmultiplied(r, g, b, a);
+fn colours(k: Kind) -> (Color, Color) {
+    let c = Color::rgba;
+    let clear = c(0, 0, 0, 0);
     match k {
         Kind::PlayerHit => (c(255, 255, 255, 255), c(255, 40, 40, 255)),
-        Kind::Graze => (Color32::TRANSPARENT, c(255, 255, 255, 110)),
-        Kind::ItemBox => (Color32::TRANSPARENT, c(80, 255, 120, 110)),
+        Kind::Graze => (clear, c(255, 255, 255, 110)),
+        Kind::ItemBox => (clear, c(80, 255, 120, 110)),
         Kind::Bullet => (c(255, 40, 40, 70), c(255, 60, 60, 230)),
         Kind::Laser => (c(255, 60, 220, 70), c(255, 80, 230, 230)),
-        Kind::EnemyHurt => (Color32::TRANSPARENT, c(60, 220, 255, 220)),
-        Kind::EnemyShot => (Color32::TRANSPARENT, c(80, 120, 255, 220)),
+        Kind::EnemyHurt => (clear, c(60, 220, 255, 220)),
+        Kind::EnemyShot => (clear, c(80, 120, 255, 220)),
         Kind::EnemyContact => (c(255, 220, 40, 50), c(255, 220, 40, 220)),
     }
 }
 
-fn draw(painter: &egui::Painter, shapes: &[Shape], frame: [f32; 4]) {
+fn draw(scene: &mut Scene, shapes: &[Shape], frame: [f32; 4]) {
     let (sx, sy) = (frame[2] / 640.0, frame[3] / 480.0);
-    let map = |p: [f32; 2]| -> Pos2 {
-        pos2(
-            frame[0] + (PLAYFIELD.x + p[0]) * sx,
-            frame[1] + (PLAYFIELD.y + p[1]) * sy,
-        )
+    let map = |[x, y]: [f32; 2]| {
+        [
+            frame[0] + (PLAYFIELD.x + x) * sx,
+            frame[1] + (PLAYFIELD.y + y) * sy,
+        ]
     };
-    let clip = Rect::from_min_max(map([0.0, 0.0]), map([PLAYFIELD.w, PLAYFIELD.h]));
-    let p = painter.with_clip_rect(clip);
-    for s in shapes {
-        let (fill, line) = colours(s.kind);
-        let pts: Vec<Pos2> = s.pts.iter().map(|&q| map(q)).collect();
-        p.add(EShape::convex_polygon(pts, fill, Stroke::new(1.0, line)));
-        if s.kind == Kind::PlayerHit {
-            // A ring around the (1–3 px) hit box so it can be found; not a collision shape.
-            let c = map([
-                (s.pts[0][0] + s.pts[2][0]) / 2.0,
-                (s.pts[0][1] + s.pts[2][1]) / 2.0,
-            ]);
-            p.circle_stroke(c, 6.0 * sx.max(1.0), Stroke::new(1.0, line));
-        }
-    }
+    let [x, y] = map([0.0, 0.0]);
+    scene.clipped(
+        Rect::new(x, y, PLAYFIELD.w * sx, PLAYFIELD.h * sy),
+        |scene| {
+            for shape in shapes {
+                let (fill, color) = colours(shape.kind);
+                let ring = Some(Ring { color, width: 1.0 });
+                scene.polygon(Polygon::Quad(shape.pts.map(map)), fill, ring);
+                if shape.kind == Kind::PlayerHit {
+                    let [a, _, b, _] = shape.pts;
+                    let centre = map([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
+                    circle(
+                        scene,
+                        centre,
+                        6.0 * sx.max(1.0),
+                        Color::rgba(0, 0, 0, 0),
+                        ring,
+                    );
+                }
+            }
+        },
+    );
 }
 
 impl Overlay for HitboxOverlay {
-    fn paint(&mut self, t: OverlayTarget<'_>, enc: &mut wgpu::CommandEncoder) {
-        if self.mode == Hitboxes::Off || self.shapes.is_empty() {
-            return;
+    fn append(&self, scene: &mut Scene, layout: OverlayLayout, _: &dyn Measure) {
+        if self.mode != Hitboxes::Off && !self.shapes.is_empty() {
+            draw(scene, &self.shapes, layout.frame);
         }
-        let (shapes, frame) = (&self.shapes, t.frame);
-        self.pass
-            .paint(t, enc, "hitboxes", |p| draw(p, shapes, frame));
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
-    }
-
-    fn device_rebuilt(&mut self) {
-        self.pass.device_rebuilt();
     }
 }
 
@@ -487,6 +479,98 @@ mod tests {
             .downcast_mut::<Gfx>()
             .expect("gfx");
         g.capture(&mut ctx.rec, size)
+    }
+
+    #[test]
+    fn scaled_capture_draws_all_layers_and_clips_hitboxes() {
+        use crate::i18n::Lang;
+        use crate::platform::overlay::{Corner, InputView, TouchOverlay, TransportOverlay};
+        use crate::platform::touch::{Ctl, Placed};
+        use th08_core::drawlist::{Recorder, Renderer};
+        use th08_render::gfx::SafeArea;
+        use th08_ui::scene::Face;
+
+        let Some(mut g) = th08_testkit::need(
+            pollster::block_on(Gfx::headless()).ok(),
+            th08_testkit::NO_GPU,
+        ) else {
+            return;
+        };
+        let size = (960, 720);
+        g.safe = SafeArea {
+            left: 48,
+            top: 24,
+            right: 0,
+            bottom: 0,
+        };
+        let mut rec = Recorder::default();
+        let plain = g.capture(&mut rec, Some(size));
+        let frame = g.frame_rect(size.0, size.1);
+        let sx = frame[2] / 640.0;
+        let sy = frame[3] / 480.0;
+        let clip_x = (frame[0] + PLAYFIELD.x * sx).round();
+        let clip_y = (frame[1] + PLAYFIELD.y * sy).round();
+        let y = clip_y + 80.0 * sy;
+        let mut touch = TouchOverlay::new(Lang::En);
+        touch.view.opacity = 1.0;
+        touch.view.controls.push((
+            Placed {
+                ctl: Ctl::Shot,
+                centre: [clip_x, y],
+                half: [26.0; 2],
+                opacity: 1.0,
+            },
+            false,
+        ));
+        let mut hud = TransportOverlay::new(Lang::En);
+        hud.view.inputs = Some(InputView {
+            word: th08_core::input::UP,
+            corner: Corner::BottomRight,
+            opacity: 1.0,
+        });
+        hud.view.strip_scale = Some(1.0);
+        hud.view.label = Some("Paused".into());
+        let title = "蠢々秋月　～ Mooned Insect";
+        let fallback = th08_render::text::system_font(None).is_some();
+        g.set_font(None);
+        if fallback {
+            let measure = g.scene_renderer().unwrap().measure();
+            let glyphs = &measure.shape(title, Face::OverlaySans).glyphs;
+            assert!(glyphs.iter().any(|g| g.fallback));
+            assert!(glyphs.iter().all(|g| g.id != 0));
+        }
+        hud.view.now_playing = Some(format!("Now playing: {title}"));
+        hud.view.toast = Some("Screenshot saved".into());
+        g.overlay = Some(Box::new(touch));
+        g.hud = Some(Box::new(hud));
+        let ui = g.capture(&mut rec, Some(size));
+        g.overlay_top = Some(Box::new(HitboxOverlay {
+            mode: Hitboxes::All,
+            shapes: vec![rect(Kind::Bullet, [-25.0, 75.0, 22.0, 85.0])],
+        }));
+        let all = g.capture(&mut rec, Some(size));
+        let mut hit_pixels = 0;
+        for (x, y, p) in all.enumerate_pixels() {
+            if p != ui.get_pixel(x, y) {
+                assert!(
+                    x as f32 >= clip_x && y as f32 >= clip_y,
+                    "hitbox outside clip at {x},{y}"
+                );
+                hit_pixels += 1;
+            }
+        }
+        assert!(hit_pixels > 100);
+        let changed_in = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+            ys.into_iter().any(|y| {
+                xs.clone()
+                    .any(|x| all.get_pixel(x, y) != plain.get_pixel(x, y))
+            })
+        };
+        assert!(changed_in(75..90, 155..175), "touch");
+        assert!(changed_in(404..604, 25..76), "replay strip");
+        assert!(changed_in(60..380, 40..110), "current track");
+        assert!(changed_in(375..635, 635..700), "toast");
+        assert!(changed_in(740..948, 630..710), "input display");
     }
 
     // Two identical stage runs, one with the viewer on (all): the World stays the same every frame, the 640×480

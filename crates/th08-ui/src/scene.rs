@@ -43,6 +43,7 @@ impl Color {
 pub enum Face {
     Serif,
     Sans,
+    OverlaySans,
 }
 
 // An outline around text or an arrow; `width` is in physical px on every screen.
@@ -99,10 +100,33 @@ pub struct Round {
     pub stroke: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Polygon {
+    Triangle([[f32; 2]; 3]),
+    Quad([[f32; 2]; 4]),
+}
+
+impl Polygon {
+    pub fn points(&self) -> &[[f32; 2]] {
+        match self {
+            Self::Triangle(points) => points,
+            Self::Quad(points) => points,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
-    Rect { rect: Rect, color: Color },
+    Rect {
+        rect: Rect,
+        color: Color,
+    },
     Round(Round),
+    Polygon {
+        shape: Polygon,
+        fill: Color,
+        stroke: Option<Ring>,
+    },
     Text(Text),
     Arrow(Arrow),
     PushClip(Rect),
@@ -142,6 +166,14 @@ impl Scene {
 
     pub fn round(&mut self, round: Round) {
         self.cmds.push(Cmd::Round(round));
+    }
+
+    pub fn polygon(&mut self, shape: Polygon, fill: Color, stroke: Option<Ring>) {
+        self.cmds.push(Cmd::Polygon {
+            shape,
+            fill,
+            stroke,
+        });
     }
 
     pub fn hit(&mut self, rect: Rect, tag: u32) {

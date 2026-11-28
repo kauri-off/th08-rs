@@ -346,14 +346,11 @@ impl ApplicationHandler<UserEvent> for App {
                     gfx(&mut r.ctx).overlay =
                         Some(Box::new(crate::platform::overlay::TouchOverlay::new(
                             crate::i18n::resolve(r.settings.language),
-                            r.settings.font.clone(),
                         )));
                 }
                 gfx(&mut r.ctx).hud =
                     Some(Box::new(crate::platform::overlay::TransportOverlay::new(
                         crate::i18n::resolve(r.settings.language),
-                        r.settings.font.clone(),
-                        r.settings.now_playing,
                     )));
                 r.pacer.start(Instant::now());
                 gfx(&mut r.ctx).safe = self.read_safe();
@@ -834,6 +831,9 @@ impl App {
         if g.safe != safe {
             log::info!("safe area {safe:?}");
             g.safe = safe;
+            if let Shell::Running(r) = &mut self.shell {
+                r.held_dirty = true;
+            }
             self.window().request_redraw();
         }
     }
@@ -1209,10 +1209,6 @@ impl App {
                     }
                     apply_live(r);
                 }
-                if let Some(l) = screen.take_layout() {
-                    self.setup.touch.layout = l.clone();
-                    save_layout(r, l);
-                }
                 if changed.is_some() {
                     self.sync_audio();
                 }
@@ -1248,7 +1244,12 @@ impl App {
                 if let WindowEvent::Resized(s) = ev {
                     gfx(&mut r.ctx).resize(s.width, s.height);
                 }
-                if screen.on_event(&window, &ev) {
+                let redraw = screen.on_event(&window, &ev);
+                if let Some(l) = screen.take_layout() {
+                    self.setup.touch.layout = l.clone();
+                    save_layout(r, l);
+                }
+                if redraw {
                     window.request_redraw();
                 }
             }
@@ -1501,28 +1502,15 @@ fn apply_live(r: &mut Running) {
     }
 }
 
-// On resume: the HUD and touch overlays are made again when the language or `now_playing` changed in the menu.
-fn refresh_overlays(r: &mut Running, (lang, now_playing): (crate::i18n::Lang, bool)) {
+fn refresh_overlays(r: &mut Running, (lang, _): (crate::i18n::Lang, bool)) {
+    use crate::platform::overlay::{TouchOverlay, TransportOverlay};
     let new_lang = crate::i18n::resolve(r.settings.language);
-    if new_lang == lang && r.settings.now_playing == now_playing {
-        return;
-    }
-    let font = r.settings.font.clone();
-    let g = gfx(&mut r.ctx);
-    g.hud = Some(Box::new(crate::platform::overlay::TransportOverlay::new(
-        new_lang,
-        font.clone(),
-        r.settings.now_playing,
-    )));
     if new_lang == lang {
         return;
     }
-    let touch = || -> Box<dyn th08_render::gfx::Overlay> {
-        Box::new(crate::platform::overlay::TouchOverlay::new(
-            new_lang,
-            font.clone(),
-        ))
-    };
+    let g = gfx(&mut r.ctx);
+    g.hud = Some(Box::new(TransportOverlay::new(new_lang)));
+    let touch = || -> Box<dyn th08_render::gfx::Overlay> { Box::new(TouchOverlay::new(new_lang)) };
     if g.overlay.is_some() {
         g.overlay = Some(touch());
     }
@@ -2068,9 +2056,10 @@ fn poll_screenshot(r: &mut Running) -> Option<String> {
 fn update_hud(r: &mut Running, window: &Window, now: Instant) -> bool {
     let touch = gfx(&mut r.ctx).overlay.is_some();
     let size = window.inner_size();
-    r.replay.strip = (r.replay.playing && touch).then(|| {
+    let strip_scale = (r.replay.playing && touch).then(|| window.scale_factor() as f32);
+    r.replay.strip = strip_scale.map(|scale| {
         let safe = gfx(&mut r.ctx).safe.rect(size.width, size.height);
-        crate::transport::strip(safe, window.scale_factor() as f32)
+        crate::transport::strip(safe, scale)
     });
     let t = r.replay.t;
     let lang = crate::i18n::resolve(r.settings.language);
@@ -2081,7 +2070,6 @@ fn update_hud(r: &mut Running, window: &Window, now: Instant) -> bool {
         (r.slow != 0 && fresh)
             .then(|| crate::transport::rate_label(lang, crate::transport::SLOW[r.slow]))
     };
-    let strip = r.replay.strip;
     if let Some(stem) = r
         .started
         .as_ref()
@@ -2107,7 +2095,6 @@ fn update_hud(r: &mut Running, window: &Window, now: Instant) -> bool {
             opacity: r.settings.input_opacity,
         }
     });
-    let safe = gfx(&mut r.ctx).safe.rect(size.width, size.height);
     if r.toast.as_ref().is_none_or(|t| now >= t.1)
         && let Some((name, err)) = crate::crashlog::take_save_error()
     {
@@ -2124,13 +2111,12 @@ fn update_hud(r: &mut Running, window: &Window, now: Instant) -> bool {
     }) {
         let view = crate::platform::overlay::TransportView {
             label,
-            strip,
+            strip_scale,
             paused: t.paused,
             toast,
             now_playing,
             inputs,
         };
-        o.safe = safe;
         if o.view != view {
             o.view = view;
             return true;
