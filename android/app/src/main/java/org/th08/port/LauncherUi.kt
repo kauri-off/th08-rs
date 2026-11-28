@@ -123,6 +123,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
@@ -354,12 +355,7 @@ private fun Screen(groups: List<Group>, rows: List<Setting>, data: GameData, act
     val homeScroll = rememberScrollState()
     val homeHeroScroll = rememberScrollState()
     val homeSideScroll = rememberScrollState()
-    var devOn by remember { mutableStateOf(ctx.getSharedPreferences(UI_PREFS, 0).getBoolean(DEV_KEY, false)) }
-    val toggleDev = {
-        devOn = !devOn
-        ctx.getSharedPreferences(UI_PREFS, 0).edit().putBoolean(DEV_KEY, devOn).apply()
-    }
-    val cats = categories(rows, data, devOn)
+    val cats = categories(rows, data)
     val fontScale = LocalDensity.current.fontScale
     val large = fontScale > 1.15f
     val select = { d: Dest ->
@@ -421,7 +417,7 @@ private fun Screen(groups: List<Group>, rows: List<Setting>, data: GameData, act
                                     play = { if (canPlay) act.play() else blocked = true },
                                     openStats = { select(Dest.Stats) }, openData = { openCat(DATA_CAT) },
                                     openBad = { rows.firstOrNull { !it.ok() }?.let { r -> openCat(categoryOf(r, cats)) } })
-                                Dest.Settings -> SettingsScreen(cats, cat, wide, data, act, showInfo, toggleDev, select = { cat = it }) { r ->
+                                Dest.Settings -> SettingsScreen(cats, cat, wide, data, act, showInfo, select = { cat = it }) { r ->
                                     cat = categoryOf(r, cats)
                                     editorKey = r.e.key
                                 }
@@ -506,14 +502,37 @@ private fun HomeScreen(
         if (error != null) LastErrorRow(error, act)
         if (!card) DataLine(data, openData)
     }
-    val hero: @Composable () -> Unit = { Hero(canPlay, blocked, data.ok(), wide, play, openBad) }
+    val hero: @Composable () -> Unit = { Hero(canPlay, wide, play) }
+    val feedback: @Composable () -> Unit = { if (blocked) PlayFeedback(data.ok(), openBad) }
     if (wide) {
         Row(Modifier.fillMaxSize().padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(32.dp)) {
-            HomePane(Modifier.weight(1f), heroScroll, content = hero)
+            HomePane(Modifier.weight(1f), heroScroll) {
+                hero()
+                feedback()
+            }
             HomePane(Modifier.weight(1f), sideScroll, content = side)
         }
     } else {
-        HomePane(Modifier.fillMaxSize().padding(horizontal = 24.dp), scroll, Alignment.Top) { hero(); side() }
+        BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 24.dp).testTag("home_viewport")) {
+            val viewportHeight = maxHeight
+            Column(
+                Modifier.fillMaxSize().verticalScroll(scroll).padding(bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().layout { measurable, constraints ->
+                        val group = measurable.measure(constraints)
+                        val top = ((viewportHeight.roundToPx() - group.height) / 2).coerceAtLeast(16.dp.roundToPx())
+                        layout(group.width, group.height + top) { group.placeRelative(0, top) }
+                    }.testTag("home_hero"),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) { hero() }
+                feedback()
+                side()
+            }
+        }
     }
 }
 
@@ -521,20 +540,19 @@ private fun HomeScreen(
 private fun HomePane(
     modifier: Modifier,
     scroll: ScrollState,
-    alignment: Alignment.Vertical = Alignment.CenterVertically,
     content: @Composable () -> Unit,
 ) {
     BoxWithConstraints(modifier) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(scroll).heightIn(min = maxHeight).padding(vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp, alignment),
+            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) { content() }
     }
 }
 
 @Composable
-private fun Hero(canPlay: Boolean, blocked: Boolean, dataOk: Boolean, wide: Boolean, play: () -> Unit, openBad: () -> Unit) {
+private fun Hero(canPlay: Boolean, wide: Boolean, play: () -> Unit) {
     val c = MaterialTheme.colorScheme
     Box(Modifier.size(if (wide) 72.dp else 96.dp).clip(RoundedCornerShape(24.dp))
         .background(Brush.verticalGradient(listOf(Color(0xFF0D1133), Color(0xFF28195B))))) {
@@ -555,13 +573,16 @@ private fun Hero(canPlay: Boolean, blocked: Boolean, dataOk: Boolean, wide: Bool
     ) {
         Icon(Icons.Default.PlayArrow, null, Modifier.size(28.dp))
         Spacer(Modifier.width(8.dp))
-        Text(label, style = MaterialTheme.typography.titleLargeEmphasized, maxLines = 1, softWrap = false)
+        Text(label, style = MaterialTheme.typography.titleLargeEmphasized, textAlign = TextAlign.Center,
+            maxLines = if (wide) 1 else Int.MAX_VALUE, softWrap = !wide)
     }
-    if (blocked) {
-        Text(str(if (dataOk) R.string.play_fix_settings else R.string.play_need_data), color = c.error, textAlign = TextAlign.Center,
-            style = MaterialTheme.typography.bodyMedium)
-        if (dataOk) TextButton(onClick = openBad) { Text(str(R.string.nav_settings), maxLines = 1) }
-    }
+}
+
+@Composable
+private fun PlayFeedback(dataOk: Boolean, openBad: () -> Unit) {
+    Text(str(if (dataOk) R.string.play_fix_settings else R.string.play_need_data), color = MaterialTheme.colorScheme.error,
+        textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
+    if (dataOk) TextButton(onClick = openBad) { Text(str(R.string.nav_settings), maxLines = 1) }
 }
 
 @Composable
@@ -650,16 +671,12 @@ private class Category(val section: Section, val title: String, val rows: List<S
     val id get() = section.id
 }
 
-private const val UI_PREFS = "launcher_ui"
-private const val DEV_KEY = "developer_section"
-
-// The sections of Sections.kt; Developer is listed once the version line has been tapped.
 @Composable
-private fun categories(rows: List<Setting>, data: GameData, devOn: Boolean): List<Category> {
+private fun categories(rows: List<Setting>, data: GameData): List<Category> {
     val lang = LocalLang.current
     val res = LocalStrings.current
     val byKey = rows.associateBy { it.e.key }
-    return SECTIONS.filter { it.id != SEC_DEV || devOn }.map { sec ->
+    return SECTIONS.map { sec ->
         val rs = sec.keys.mapNotNull { byKey[it] }
         val state = when {
             sec.id == SEC_APP -> dataSummary(data)
@@ -684,7 +701,6 @@ private fun SettingsScreen(
     data: GameData,
     act: LauncherActions,
     showInfo: (String, String) -> Unit,
-    toggleDev: () -> Unit,
     select: (String?) -> Unit,
     edit: (Setting) -> Unit,
 ) {
@@ -698,7 +714,7 @@ private fun SettingsScreen(
             Box(Modifier.weight(2f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                 shown?.let {
                     details.SaveableStateProvider("wide:${it.id}") {
-                        CategoryPage(it, rememberSettingsDetailState(), data, act, showInfo, toggleDev, edit,
+                        CategoryPage(it, rememberSettingsDetailState(), data, act, showInfo, edit,
                             Modifier.widthIn(max = 600.dp).fillMaxSize())
                     }
                 }
@@ -711,7 +727,7 @@ private fun SettingsScreen(
                 CategoryList(cats, sections, null, chevron = true, Modifier.fillMaxSize(), select)
             } else {
                 details.SaveableStateProvider("compact:${page.id}") {
-                    CategoryPage(page, rememberSettingsDetailState(), data, act, showInfo, toggleDev, edit, Modifier.fillMaxSize())
+                    CategoryPage(page, rememberSettingsDetailState(), data, act, showInfo, edit, Modifier.fillMaxSize())
                 }
             }
         }
@@ -767,7 +783,7 @@ private fun CategoryList(cats: List<Category>, state: LazyListState, selected: S
 }
 
 @Composable
-private fun CategoryPage(cat: Category, state: LazyListState, data: GameData, act: LauncherActions, showInfo: (String, String) -> Unit, toggleDev: () -> Unit, edit: (Setting) -> Unit, modifier: Modifier) {
+private fun CategoryPage(cat: Category, state: LazyListState, data: GameData, act: LauncherActions, showInfo: (String, String) -> Unit, edit: (Setting) -> Unit, modifier: Modifier) {
     val lang = LocalLang.current
     LazyColumn(modifier, state = state, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (cat.id == SEC_DEV) {
@@ -797,7 +813,7 @@ private fun CategoryPage(cat: Category, state: LazyListState, data: GameData, ac
             }
             item("version") {
                 Block {
-                    ShellRow(str(R.string.version), "${BuildConfig.VERSION_NAME} (${BuildConfig.CHANNEL})", modifier = Modifier.clickable(onClick = toggleDev))
+                    ShellRow(str(R.string.version), "${BuildConfig.VERSION_NAME} (${BuildConfig.CHANNEL})")
                 }
             }
         }

@@ -1,7 +1,14 @@
 package org.th08.port
 
+import android.graphics.Insets
+import android.view.View
+import android.view.WindowInsets
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -12,6 +19,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.Density
 import kotlinx.coroutines.CompletableDeferred
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -111,7 +120,7 @@ class LauncherStatsTest {
 
     @Test
     @Config(qualifiers = "en-w400dp-h820dp-port")
-    fun lateSummaryKeepsCompactPlayInPlace() {
+    fun compactHeroIsCenteredAndLateSummaryKeepsPlayInPlace() {
         val summary = CompletableDeferred<Result<JSONObject>>()
         val loader: suspend (StatsRequest) -> Result<JSONObject> = { request ->
             check(request.game == null)
@@ -123,6 +132,11 @@ class LauncherStatsTest {
             }
         }
         val play = label(R.string.play)
+        val viewport = compose.onNodeWithTag("home_viewport").getUnclippedBoundsInRoot()
+        val hero = compose.onNodeWithTag("home_hero").getUnclippedBoundsInRoot()
+        assertEquals((viewport.top.value + viewport.bottom.value) / 2, (hero.top.value + hero.bottom.value) / 2, 1f)
+        assertEquals((viewport.left.value + viewport.right.value) / 2, (hero.left.value + hero.right.value) / 2, 1f)
+        play.assertIsDisplayed()
         val bounds = play.getUnclippedBoundsInRoot()
         compose.mainClock.autoAdvance = false
         compose.runOnIdle { summary.complete(Result.success(summary())) }
@@ -131,6 +145,74 @@ class LauncherStatsTest {
             assertEquals(bounds, play.getUnclippedBoundsInRoot())
         }
         label(R.string.home_best).assertIsDisplayed()
+        assertEquals(hero, compose.onNodeWithTag("home_hero").getUnclippedBoundsInRoot())
+    }
+
+    @Test
+    @Config(qualifiers = "en-w320dp-h360dp-port")
+    fun shortCompactHomeScrollsAtLargeFontScaleWithCutouts() {
+        val loader: suspend (StatsRequest) -> Result<JSONObject> = { Result.success(summary()) }
+        lateinit var view: View
+        var density = 0f
+        compose.setContent {
+            val contentView = LocalView.current
+            val scale = LocalDensity.current.density
+            SideEffect {
+                view = contentView
+                density = scale
+            }
+            CompositionLocalProvider(
+                LocalStrings provides resources,
+                LocalStatsLoader provides loader,
+                LocalDensity provides Density(scale, fontScale = 2f),
+            ) {
+                Th08Theme { LauncherScreen(emptyList(), emptyList(), GameData.Bundled, Actions) }
+            }
+        }
+        val play = label(R.string.play)
+        val viewportNode = compose.onNodeWithTag("home_viewport")
+        compose.runOnIdle { view.dispatchApplyWindowInsets(WindowInsets.Builder().build()) }
+        val initial = viewportNode.getUnclippedBoundsInRoot()
+        compose.runOnIdle {
+            val cutout = WindowInsets.Type.displayCutout()
+            val insets = WindowInsets.Builder()
+                .setInsets(cutout, Insets.of(24, 36, 48, 54))
+                .setVisible(cutout, true)
+                .build()
+            view.dispatchApplyWindowInsets(insets)
+        }
+        val viewport = viewportNode.getUnclippedBoundsInRoot()
+        assertEquals(initial.left.value + 24 / density, viewport.left.value, 1f)
+        assertEquals(initial.top.value + 36 / density, viewport.top.value, 1f)
+        assertEquals(initial.right.value - 48 / density, viewport.right.value, 1f)
+        assertEquals(initial.bottom.value - 54 / density, viewport.bottom.value, 1f)
+        val hero = compose.onNodeWithTag("home_hero").getUnclippedBoundsInRoot()
+        assertEquals(viewport.top.value + 16f, hero.top.value, 1f)
+        assertTrue(hero.bottom > viewport.bottom)
+        play.performScrollTo().assertIsDisplayed()
+        val playBottom = play.getUnclippedBoundsInRoot().bottom
+        val best = label(R.string.home_best)
+        assertTrue(best.getUnclippedBoundsInRoot().top > playBottom)
+        best.performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(resources.getString(R.string.game_data), substring = true)
+            .performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "en-w400dp-h820dp-port")
+    fun initialSettingsIncludesDeveloperAndVersionIsInformational() {
+        val loader: suspend (StatsRequest) -> Result<JSONObject> = { Result.success(summary()) }
+        compose.setContent {
+            CompositionLocalProvider(LocalStrings provides resources, LocalStatsLoader provides loader) {
+                Th08Theme { LauncherScreen(emptyList(), emptyList(), GameData.Bundled, Actions) }
+            }
+        }
+        label(R.string.nav_settings).performClick()
+        label(R.string.developer).assertIsDisplayed().performClick()
+        label(R.string.developer_summary).assertIsDisplayed()
+        compose.onNodeWithContentDescription(resources.getString(R.string.back)).performClick()
+        label(R.string.section_app).performClick()
+        label(R.string.version).performScrollTo().assertIsDisplayed().assertHasNoClickAction()
     }
 
     @Test
