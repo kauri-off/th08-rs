@@ -1,4 +1,4 @@
-//! Measuring and shaping UI text with the fonts the UI ships; advances are linear, so points measure the same at any scale.
+//! Measuring and shaping UI text with bundled fonts and a gameplay-overlay fallback.
 use crate::scene::Face;
 use crate::wrap::{latin_dots, pieces};
 use std::cell::RefCell;
@@ -48,6 +48,7 @@ pub fn wrap_lines(text: &str, max: f32, face: Face, size: f32, m: &dyn Measure) 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glyph {
     pub id: u16,
+    pub fallback: bool,
     // Pen position in ems from the start of the run.
     pub x: f32,
     pub y: f32,
@@ -65,7 +66,7 @@ const SHAPE_CACHE: usize = 4096;
 pub fn font(face: Face) -> FontRef<'static> {
     let data = match face {
         Face::Serif => SERIF_FONT,
-        Face::Sans => SANS_FONT,
+        Face::Sans | Face::OverlaySans => SANS_FONT,
     };
     FontRef::from_index(data, 0).expect("the shipped UI font parses")
 }
@@ -73,42 +74,47 @@ pub fn font(face: Face) -> FontRef<'static> {
 #[derive(Default)]
 struct Cache {
     ctx: ShapeContext,
-    runs: [HashMap<String, Rc<Shaped>>; 2],
+    runs: [HashMap<String, Rc<Shaped>>; 3],
 }
 
 // Shapes and measures on the CPU; the results are cached per string.
 #[derive(Default)]
 pub struct Shaper {
     cache: RefCell<Cache>,
+    fallback: Option<FontRef<'static>>,
 }
 
-// Maximal pieces of `text` in one script; neutral characters join the run before them.
-fn runs(text: &str) -> Vec<(Script, &str)> {
-    let mut out: Vec<(Script, usize)> = Vec::new();
+fn runs(text: &str, uses_fallback: impl Fn(char) -> bool) -> Vec<(Script, bool, &str)> {
+    let mut out: Vec<(Script, bool, usize)> = Vec::new();
     for (at, c) in text.char_indices() {
-        let s = c.script();
-        let neutral = matches!(s, Script::Common | Script::Inherited | Script::Unknown);
+        let script = c.script();
+        let fallback = uses_fallback(c);
+        let neutral = matches!(script, Script::Common | Script::Inherited | Script::Unknown);
         match out.last_mut() {
-            Some((ls, _)) if neutral || *ls == s => {}
-            Some((ls, _)) if matches!(ls, Script::Common) => *ls = s,
-            _ => out.push((s, at)),
+            Some((s, f, _)) if *f == fallback && (neutral || *s == script) => {}
+            Some((s, f, _)) if *f == fallback && *s == Script::Common => *s = script,
+            _ => out.push((script, fallback, at)),
         }
     }
-    let ends: Vec<usize> = out
-        .iter()
-        .skip(1)
-        .map(|r| r.1)
-        .chain([text.len()])
-        .collect();
+    let ends = out.iter().skip(1).map(|r| r.2).chain([text.len()]);
     out.iter()
         .zip(ends)
-        .map(|(&(s, at), end)| (s, &text[at..end]))
+        .map(|(&(script, fallback, at), end)| (script, fallback, &text[at..end]))
         .collect()
 }
 
 impl Shaper {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn set_fallback(&mut self, data: Option<&'static [u8]>) {
+        self.fallback = data.and_then(|data| FontRef::from_index(data, 0));
+        self.cache.get_mut().runs[Face::OverlaySans as usize].clear();
+    }
+
+    pub(crate) fn fallback(&self) -> Option<FontRef<'static>> {
+        self.fallback
     }
 
     pub fn shape(&self, text: &str, face: Face) -> Rc<Shaped> {
@@ -120,23 +126,62 @@ impl Shaper {
         if map.len() >= SHAPE_CACHE {
             map.clear();
         }
-        let shaped = Rc::new(shape_uncached(&mut c.ctx, text, face));
+        let fallback = if face == Face::OverlaySans {
+            self.fallback
+        } else {
+            None
+        };
+        let shaped = Rc::new(shape_uncached(&mut c.ctx, text, face, fallback));
         map.insert(text.to_string(), shaped.clone());
         shaped
     }
 }
 
-fn shape_uncached(ctx: &mut ShapeContext, text: &str, face: Face) -> Shaped {
-    let text = latin_dots(text);
+fn covered(text: &str, primary: FontRef<'_>, fallback: Option<FontRef<'_>>) -> String {
+    let map = primary.charmap();
+    let other = fallback.map(|f| f.charmap());
+    text.chars()
+        .map(|c| {
+            if c.is_control()
+                || c.is_whitespace()
+                || map.map(c) != 0
+                || other.is_some_and(|m| m.map(c) != 0)
+            {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+fn shape_uncached(
+    ctx: &mut ShapeContext,
+    text: &str,
+    face: Face,
+    fallback: Option<FontRef<'static>>,
+) -> Shaped {
+    let primary = font(face);
+    let text = covered(&latin_dots(text), primary, fallback);
+    let map = primary.charmap();
+    let other = fallback.map(|f| f.charmap());
     let mut glyphs = Vec::new();
     let mut pen = 0.0;
-    for (script, run) in runs(&text) {
-        let mut shaper = ctx.builder(font(face)).script(script).size(1.0).build();
+    for (script, uses_fallback, run) in runs(&text, |c| {
+        other.is_some_and(|m| map.map(c) == 0 && m.map(c) != 0)
+    }) {
+        let f = if uses_fallback {
+            fallback.expect("covered by fallback")
+        } else {
+            primary
+        };
+        let mut shaper = ctx.builder(f).script(script).size(1.0).build();
         shaper.add_str(run);
         shaper.shape_with(|cluster| {
             for g in cluster.glyphs {
                 glyphs.push(Glyph {
                     id: g.id,
+                    fallback: uses_fallback,
                     x: pen + g.x,
                     y: g.y,
                 });
@@ -218,6 +263,20 @@ mod tests {
             assert!(
                 s.shape(t, Face::Serif).glyphs.iter().all(|g| g.id != 0),
                 "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn characters_outside_the_font_shape_as_a_question_mark() {
+        let s = Shaper::new();
+        for face in [Face::Serif, Face::Sans] {
+            let odd = s.shape("Pad 手柄\u{1F3AE}ẞ", face);
+            assert!(odd.glyphs.iter().all(|g| g.id != 0), "{face:?}");
+            assert_eq!(
+                odd.width,
+                s.shape(&covered("Pad 手柄\u{1F3AE}ẞ", font(face), None), face)
+                    .width
             );
         }
     }

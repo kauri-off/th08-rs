@@ -47,10 +47,7 @@ th08-core = { path = "crates/th08-core" }
 th08-formats = { path = "crates/th08-formats" }
 th08-render = { path = "crates/th08-render" }
 anyhow = "1.0.104"
-# Japanese phrase boundaries for line breaking in the port UI (theme.rs).
 th08-ui = { path = "crates/th08-ui" }
-egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
-egui-wgpu = { version = "0.37", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 log = "0.4.34"
 semver = "1"
@@ -60,9 +57,6 @@ toml = "1.1"
 th08-thcrap = { path = "crates/th08-thcrap" }
 web-time = "1.1.0"
 wgpu = "30"
-# The port's own UI toolkit, GPL-3.0-only option; versions and the Android crate are explained in src/slintui.rs.
-slint = { version = "=1.18.1", default-features = false, features = ["compat-1-2", "std", "renderer-femtovg-wgpu", "unstable-wgpu-30"] }
-i-slint-backend-testing = { version = "=1.18.1", optional = true }
 winit = "0.30"
 # Presentation packs (packs.rs) and save backups (saves.rs) as .zip.
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -73,15 +67,11 @@ default = ["gamepad-linux", "discord"]
 discord = ["dep:discord-rich-presence"]
 # Joystick on Linux (gilrs links libudev); `--no-default-features` builds without it where libudev-dev is missing.
 gamepad-linux = ["dep:gilrs"]
-# Element queries for the Slint layout check (uishots, tests).
-ui-check = ["dep:i-slint-backend-testing"]
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 gilrs = "0.11.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Slint's text stack loads fontconfig at run time, so no build machine needs its headers.
-fontique = { version = "0.11.1", features = ["fontconfig-dlopen"] }
 gilrs = { version = "0.11.2", optional = true }
 # The window's icon on Wayland (icon/wayland.rs): winit's own Wayland crates, libwayland dlopened as winit does.
 wayland-backend = { version = "0.3.17", features = ["client_system", "dlopen"] }
@@ -96,10 +86,8 @@ ab_glyph = "0.2"
 
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }
-slint-build = "=1.18.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "wayland", "x11"] }
 directories = "6"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # The launcher's update check (update.rs).
@@ -108,7 +96,12 @@ ureq = "3.4"
 pollster = "1.0.1"
 
 # Desktop only: no file/message dialogs, CLI or stderr logger on wasm (page) or Android (logcat).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+egui-wgpu = { version = "0.37", default-features = false }
+
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
+egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "wayland", "x11"] }
 clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "color", "string"] }
 # No RUST_LOG `/regex` filter: keeps regex out of the binary.
 env_logger = { version = "0.11.11", default-features = false, features = ["auto-color", "humantime"] }
@@ -130,8 +123,6 @@ th08-repack = { path = "crates/th08-repack", features = ["device"] }
 # _exit for the end of the :game process (lib.rs).
 libc = "0.2"
 winit = { version = "0.30", features = ["android-native-activity"] }
-# slint compiles its public femtovg module out on Android; same pin as slint.
-i-slint-renderer-femtovg = { version = "=1.18.1", default-features = false, features = ["wgpu-30"] }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 discord-rich-presence = { version = "1.1.0", optional = true }

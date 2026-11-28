@@ -9,34 +9,40 @@ cd "$W" || exit 2
 
 # Writes the stamp once the main job and, when one was asked for, the emulator job have both passed.
 promote() (
-  local f=$1 run=$2
+  local f=$1 run=$2 part=$3
   flock -x 9 || exit 2
+  cat > "$run/$part.tmp" && mv "$run/$part.tmp" "$run/$part" || exit 2
   [[ -f $run/main && ( ! -f $run/needs_emu || -f $run/emu ) ]] || exit 0
   cat "$run/main" - <<< "emu: $(cat "$run/emu" 2> /dev/null || echo none)" > "$run/stamp" || exit 2
   mv "$run/stamp" "$f" || exit 2
   echo "== stamp $f"
 ) 9>"$2/lock"
 
-clean() { [[ -z $(git status --porcelain) ]]; }
+clean() {
+  local status
+  status=$(git status --porcelain) && [[ -z $status ]]
+}
 rank() { case $1 in light) echo 1 ;; full) echo 2 ;; batch) echo 3 ;; *) echo 0 ;; esac; }
 
-if [[ ${1:-} == emu ]]; then
-  head=$2 name=$3 run=$4
-  clean && [[ $(git rev-parse HEAD) == "$head" ]] || { echo "FAIL: $W changed since the check was queued"; exit 1; }
+if [[ ${1:-} == emu || ${1:-} == run ]]; then
+  if [[ $1 == emu ]]; then head=$2 run=$4; else head=$3 run=$5; fi
+  [[ $(cat "$run/head" 2> /dev/null) == "$head" ]] || { echo "FAIL: check run does not match $head"; exit 2; }
+  clean && [[ $(git rev-parse HEAD) == "$head" ]] || { echo "FAIL: $W changed since the check was prepared"; exit 1; }
   [[ -n ${J:-} ]] && export CARGO_BUILD_JOBS=$J
-  env PROBE=0 TH08_REQUIRE_DATA=1 tools/android/menu_check "$run/device" || { echo "== check $name: FAIL: menu_check"; exit 1; }
+fi
+
+if [[ ${1:-} == emu ]]; then
+  name=$3
+  env PROBE=0 SCENE_SCROLL=0 TH08_REQUIRE_DATA=1 tools/android/menu_check "$run/device" || { echo "== check $name: FAIL: menu_check"; exit 1; }
   clean && [[ $(git rev-parse HEAD) == "$head" ]] || { echo "FAIL: $W changed during the check"; exit 1; }
   f=$MAIN/devdata/checks/$(git rev-parse "$head^{tree}").pass
-  echo "${TH08_CHECK_JOB:-direct}" > "$run/emu" || exit 2
-  promote "$f" "$run" || exit 2
+  promote "$f" "$run" emu <<< "${TH08_CHECK_JOB:-direct}" || exit 2
   echo "== check $name: menu_check PASS"
   exit 0
 fi
 
 if [[ ${1:-} == run ]]; then
-  level=$2 head=$3 name=$4 run=$5
-  clean && [[ $(git rev-parse HEAD) == "$head" ]] || { echo "FAIL: $W changed since the check was queued"; exit 1; }
-  [[ -n ${J:-} ]] && export CARGO_BUILD_JOBS=$J
+  level=$2 name=$4
   step() { echo "== $*"; "$@" || { echo "== check $name: FAIL: $*"; exit 1; }; }
   if [[ -n ${TH08_CHECK_FAKE:-} ]]; then
     # Selftest stand-in for the cargo steps.
@@ -65,8 +71,7 @@ if [[ ${1:-} == run ]]; then
   f=$MAIN/devdata/checks/$tree.pass
   { echo "level: $level"; echo "tree: $tree"; echo "head: $head"; echo "branch: $(git branch --show-current)"
     echo "name: $name"; echo "jobs: ${TH08_CHECK_JOB:-direct}"; echo "time: $(date -Is)"; if [[ $level == batch ]]; then echo "batch_due: yes"; fi
-  } > "$run/main" || exit 2
-  promote "$f" "$run" || exit 2
+  } | promote "$f" "$run" main || exit 2
   echo "== check $name: main checks PASS ($level)"
   exit 0
 fi
@@ -95,12 +100,13 @@ fi
 echo "tools/check: $name at ${head:0:12}, level $level" >&2
 mkdir -p "$(dirname "$f")" || exit 2
 run=$(mktemp -d "$MAIN/devdata/checks/run.XXXXXXXX") || exit 2
+printf '%s\n' "$head" > "$run/head" || exit 2
 [[ -z $want_emu ]] || : > "$run/needs_emu" || exit 2
 if [[ -n $prepare ]]; then
   printf '%s\n' "$level" "$head" "$run" "${want_emu:-0}"
   exit
 fi
 "$SELF" run "$level" "$head" "$name" "$run" || exit
-if [[ -n $want_emu && -z ${TH08_CHECK_FAKE:-} ]]; then
+if [[ -n $want_emu ]]; then
   QEMU_PORT=${QEMU_PORT:-5584} "$SELF" emu "$head" "$name" "$run"
 fi

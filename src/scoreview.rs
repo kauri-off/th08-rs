@@ -83,10 +83,13 @@ impl Clear {
 
 // Vanilla card names from the game's ECL (spell block, op 122), by card id; None where no file names the card.
 pub fn ecl_names(dir: &Path) -> Vec<Option<String>> {
+    content(dir)
+        .as_ref()
+        .map_or_else(|| vec![None; CARDS], names_from_content)
+}
+
+fn names_from_content(view: &th08_core::content::LogicView) -> Vec<Option<String>> {
     let mut out = vec![None; CARDS];
-    let Some(view) = content(dir) else {
-        return out;
-    };
     let names: Vec<String> = view
         .present()
         .names()
@@ -115,7 +118,7 @@ pub fn ecl_names(dir: &Path) -> Vec<Option<String>> {
 }
 
 fn content(dir: &Path) -> Option<th08_core::content::LogicView> {
-    use th08_core::content::{CONTENT_FILES, CONTENT_PACK, Content, LogicView};
+    use th08_core::content::{CONTENT_FILES, CONTENT_PACK};
     let path = CONTENT_FILES
         .iter()
         .map(|n| crate::sources::find_file(dir, n))
@@ -124,12 +127,32 @@ fn content(dir: &Path) -> Option<th08_core::content::LogicView> {
     let pack = path
         .file_name()
         .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(CONTENT_PACK));
+    content_bytes(raw, pack)
+}
+
+fn content_bytes(raw: Vec<u8>, pack: bool) -> Option<th08_core::content::LogicView> {
+    use th08_core::content::{Content, LogicView};
     let c = if pack {
         Content::Pack(th08_formats::pack::Pack::from_bytes(raw).ok()?)
     } else {
         Content::Archive(th08_formats::archive::Archive::from_bytes(raw).ok()?)
     };
     Some(LogicView::new(c))
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn ecl_names_from_asset(
+    fd: std::os::fd::OwnedFd,
+    offset: u64,
+    len: usize,
+    pack: bool,
+) -> Option<Vec<Option<String>>> {
+    use std::os::unix::fs::FileExt as _;
+    let mut raw = vec![0; len];
+    std::fs::File::from(fd)
+        .read_exact_at(&mut raw, offset)
+        .ok()?;
+    content_bytes(raw, pack).as_ref().map(names_from_content)
 }
 
 // Every op-122 block of every sub, in file order.
@@ -234,10 +257,24 @@ pub fn view(sd: &ScoreDat, db: Option<&TextDb>, ecl: &[Option<String>]) -> View 
     }
 }
 
+fn read_file(path: &Path) -> std::io::Result<ScoreDat> {
+    let data = std::fs::read(path)?;
+    ScoreDat::parse(&data, None)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
 pub fn read(save: &Path) -> Result<ScoreDat, String> {
-    let p = save.join(FILE);
-    let data = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-    ScoreDat::parse(&data, None).map_err(|e| format!("{}: {e}", p.display()))
+    let path = save.join(FILE);
+    read_file(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub(crate) fn read_optional(save: &Path) -> Result<Option<ScoreDat>, String> {
+    let path = save.join(FILE);
+    match read_file(&path) {
+        Ok(score) => Ok(Some(score)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 pub fn view_json(v: &View) -> Value {

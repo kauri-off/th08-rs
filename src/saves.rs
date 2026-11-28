@@ -285,14 +285,40 @@ pub struct Imported {
     pub backup: Option<String>,
 }
 
-// Validates `data` fully, keeps a backup zip of the current files, then writes the archive's files over them.
-// port.cfg rows are applied only with `with_port_cfg` (paths like game_dir are machine-specific).
+#[derive(Debug)]
+struct ImportError {
+    message: String,
+    backup: Option<String>,
+}
+
+impl From<String> for ImportError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            backup: None,
+        }
+    }
+}
+
+// Validates the archive and keeps a recovery ZIP before replacing any files.
 pub fn import(
     store: &mut dyn Store,
     data: &[u8],
     with_port_cfg: bool,
     t: &LocalTime,
 ) -> Result<Imported, String> {
+    import_checked(store, data, with_port_cfg, t).map_err(|e| match e.backup {
+        Some(b) => format!("{} (recovery backup: {b})", e.message),
+        None => e.message,
+    })
+}
+
+fn import_checked(
+    store: &mut dyn Store,
+    data: &[u8],
+    with_port_cfg: bool,
+    t: &LocalTime,
+) -> Result<Imported, ImportError> {
     let a = validate(data)?;
     let cfg = a
         .port_cfg
@@ -311,27 +337,35 @@ pub fn import(
                 .map_err(|e| format!("backup not saved, nothing imported: {e}"))?,
         )
     };
-    let fail = |e: String| match &backup {
-        Some(b) => format!("{e} (the previous files are in {b})"),
-        None => e,
-    };
     let mut files = 0;
-    for (name, d) in [("score.dat", &a.score), ("th08.cfg", &a.cfg)] {
-        if let Some(d) = d {
-            store.write(name, d).map_err(fail)?;
+    let result = (|| {
+        for (name, d) in [("score.dat", &a.score), ("th08.cfg", &a.cfg)] {
+            if let Some(d) = d {
+                store.write(name, d)?;
+                files += 1;
+            }
+        }
+        for (n, d) in &a.replays {
+            store.write(&format!("replay/{n}"), d)?;
             files += 1;
         }
-    }
-    for (n, d) in &a.replays {
-        store.write(&format!("replay/{n}"), d).map_err(fail)?;
-    }
-    if !cfg.is_empty() {
-        let c: Vec<(&'static str, Option<&str>)> =
-            cfg.iter().map(|(k, v)| (*k, Some(v.as_str()))).collect();
-        store.set_port_cfg(&c).map_err(fail)?;
+        if !cfg.is_empty() {
+            let c: Vec<(&'static str, Option<&str>)> =
+                cfg.iter().map(|(k, v)| (*k, Some(v.as_str()))).collect();
+            store.set_port_cfg(&c)?;
+        }
+        Ok::<(), String>(())
+    })();
+    if let Err(e) = result {
+        let message = if files == 0 {
+            e
+        } else {
+            format!("Restore stopped after replacing {files} save file(s): {e}")
+        };
+        return Err(ImportError { message, backup });
     }
     Ok(Imported {
-        files: files + a.replays.len(),
+        files,
         replays: a.replays.len(),
         port_cfg: !cfg.is_empty(),
         backup,
@@ -378,7 +412,14 @@ impl Store for DirStore {
     }
 
     fn keep_backup(&mut self, name: &str, zip: &[u8]) -> Result<String, String> {
-        let p = self.save.join(name);
+        let mut p = self.save.join(name);
+        let stem = name.trim_end_matches(".zip");
+        for version in 2.. {
+            if !p.try_exists().map_err(|e| e.to_string())? {
+                break;
+            }
+            p = self.save.join(format!("{stem}-{version}.zip"));
+        }
         crate::platform::write_atomic(&p, zip).map_err(|e| format!("{}: {e}", p.display()))?;
         Ok(p.display().to_string())
     }
@@ -423,11 +464,11 @@ pub mod bridge {
                 }
                 let data = std::fs::read(&zip).map_err(|e| e.to_string())?;
                 let with_cfg = r["port_cfg"].as_bool().unwrap_or(false);
-                let r = super::import(&mut st, &data, with_cfg, &t)?;
-                Ok(
-                    json!({"files": r.files, "replays": r.replays, "port_cfg": r.port_cfg,
-                          "backup": r.backup}),
-                )
+                Ok(match super::import_checked(&mut st, &data, with_cfg, &t) {
+                    Ok(r) => json!({"files": r.files, "replays": r.replays, "port_cfg": r.port_cfg,
+                                    "backup": r.backup}),
+                    Err(e) => json!({"error": e.message, "backup": e.backup}),
+                })
             }
             _ => Err(format!("unknown op {op:?}")),
         }
@@ -775,6 +816,47 @@ mod tests {
             std::fs::read(b.join("save/replay/th8_02.rpy")).unwrap(),
             rpy(b"r2-B")
         );
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn native_partial_restore_keeps_a_recovery_archive() {
+        let a = tmp("partial-src");
+        let b = tmp("partial-dst");
+        fill(&a, b"A");
+        fill(&b, b"B");
+        let zip = b.join("import.zip");
+        std::fs::write(&zip, export(&store(&a), &T).unwrap().zip).unwrap();
+        let cfg = b.join("save/th08.cfg");
+        std::fs::remove_file(&cfg).unwrap();
+        std::fs::create_dir(&cfg).unwrap();
+        let req = serde_json::json!({
+            "op": "import", "config": b.join("config"), "save": b.join("save"),
+            "zip": zip, "port_cfg": true,
+        });
+        let reply = || {
+            serde_json::from_str::<serde_json::Value>(&bridge::handle(&req.to_string())).unwrap()
+        };
+        let failed = reply();
+        let error = failed["error"].as_str().unwrap();
+        assert!(error.contains("after replacing 1 save file") && error.contains("th08.cfg"));
+        assert_eq!(store(&b).read("score.dat").unwrap(), score(b"A"));
+        assert_eq!(store(&b).read("replay/th8_01.rpy").unwrap(), rpy(b"r1-B"));
+        let backup = PathBuf::from(failed["backup"].as_str().unwrap());
+        let saved = std::fs::read(&backup).unwrap();
+        let duplicate = store(&b)
+            .keep_backup(
+                backup.file_name().unwrap().to_str().unwrap(),
+                b"another copy",
+            )
+            .unwrap();
+        assert_ne!(PathBuf::from(duplicate), backup);
+        assert_eq!(std::fs::read(&backup).unwrap(), saved);
+
+        std::fs::remove_dir(&cfg).unwrap();
+        import(&mut store(&b), &saved, true, &T).unwrap();
+        assert_eq!(store(&b).read("score.dat").unwrap(), score(b"B"));
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
     }

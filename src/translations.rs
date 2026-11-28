@@ -93,6 +93,26 @@ struct Report {
     repaint: Repaint,
 }
 
+impl Report {
+    fn finish_list(&self, result: anyhow::Result<Vec<ServerLang>>) -> Option<Outcome> {
+        match result {
+            Ok(list) => {
+                let mut state = lock(&self.state);
+                state.server = Some(list);
+                if matches!(&state.outcome, Some(Outcome::Failed { lang, .. }) if lang == "thpatch.net")
+                {
+                    state.outcome = None;
+                }
+                None
+            }
+            Err(e) => Some(Outcome::Failed {
+                lang: "thpatch.net".into(),
+                error: format!("{e:#}"),
+            }),
+        }
+    }
+}
+
 impl Progress for Report {
     fn line(&self, s: &str) {
         log::info!("translations: {s}");
@@ -187,16 +207,14 @@ impl Manager {
     }
 
     pub fn load_list(&self) -> bool {
-        self.spawn("", |r| match manage::server_languages(&Client::new()) {
-            Ok(l) => {
-                lock(&r.state).server = Some(l);
-                None
-            }
-            Err(e) => Some(Outcome::Failed {
-                lang: "thpatch.net".into(),
-                error: format!("{e:#}"),
-            }),
-        })
+        self.load_list_with(|| manage::server_languages(&Client::new()))
+    }
+
+    fn load_list_with(
+        &self,
+        read: impl FnOnce() -> anyhow::Result<Vec<ServerLang>> + Send + 'static,
+    ) -> bool {
+        self.spawn("", |r| r.finish_list(read()))
     }
 
     // Download (or update) `code` into `<config>/packs/lang_<code>`.
@@ -247,7 +265,7 @@ mod web;
 mod tests {
     use super::*;
 
-    fn wait(m: &Manager) -> State {
+    pub(super) fn wait(m: &Manager) -> State {
         let t = std::time::Instant::now();
         while m.busy() {
             assert!(t.elapsed().as_secs() < 10, "job still busy");
@@ -415,6 +433,56 @@ pub mod bridge {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::translations::{ServerLang, tests::wait};
+
+        #[test]
+        fn list_failure_keeps_snapshot_and_allows_retry() {
+            let m = Manager::new(Path::new("/nonexistent"), || {});
+            let fail = || anyhow::bail!("language lang_two: read files.js: connection reset");
+            let snapshot = |revision: &str| {
+                ["lang_one", "lang_two"]
+                    .into_iter()
+                    .map(|id| ServerLang {
+                        id: id.into(),
+                        title: id.into(),
+                        base: Vec::new(),
+                        text_files: 1,
+                        chain_files: 1,
+                        images: 0,
+                        revision: revision.into(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            assert!(m.load_list_with(fail));
+            wait(&m);
+            let failed = reply(&m, None, true);
+            assert_eq!(failed["server"], Value::Null);
+            assert_eq!(failed["outcome"]["kind"], "failed");
+            assert_eq!(failed["outcome"]["lang"], "thpatch.net");
+
+            assert!(m.load_list_with(move || Ok(snapshot("first"))));
+            wait(&m);
+            let first = reply(&m, None, true);
+            assert_eq!(first["outcome"], Value::Null);
+            assert_eq!(first["server"].as_array().unwrap().len(), 2);
+            assert_eq!(first["server"][0]["code"], "one");
+            assert_eq!(first["server"][1]["code"], "two");
+
+            assert!(m.load_list_with(fail));
+            wait(&m);
+            let failed_refresh = reply(&m, None, true);
+            assert_eq!(failed_refresh["server"], first["server"]);
+            assert_eq!(failed_refresh["outcome"], failed["outcome"]);
+
+            assert!(m.load_list_with(move || Ok(snapshot("second"))));
+            wait(&m);
+            let refreshed = reply(&m, None, true);
+            assert_eq!(refreshed["outcome"], Value::Null);
+            assert_eq!(refreshed["server"].as_array().unwrap().len(), 2);
+            assert_eq!(refreshed["server"][0]["revision"], "second");
+            assert_eq!(refreshed["server"][1]["revision"], "second");
+        }
 
         #[test]
         fn status_and_refusals() {

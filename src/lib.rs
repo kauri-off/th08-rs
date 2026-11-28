@@ -24,12 +24,13 @@ pub mod scoreview;
 pub mod selfupdate;
 pub mod settings;
 pub mod settings_store;
-pub mod slintui;
 pub mod sources;
 pub mod stats;
+#[cfg(not(target_os = "android"))]
 pub mod theme;
 pub mod translations;
 pub mod transport;
+#[cfg(not(target_os = "android"))]
 pub mod uicheck;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update;

@@ -1,29 +1,11 @@
-//! Touch overlay and the port HUD (replay transport, toasts, input display): egui painter-only passes onto the window target after the blit, not the frame.
+//! Touch controls and gameplay HUD drawn over the blitted frame.
 
 use super::touch::{Ctl, Screen, TouchView};
 use crate::i18n::{self, Lang};
 use crate::transport::Action;
-use egui::{Align2, Color32, FontId, LayerId, Order, Pos2, Rect, Stroke, pos2, vec2};
-use th08_render::gfx::{Overlay, OverlayTarget};
-
-// An egui painter-only pass: its context and renderer; the renderer is made on the first paint (it needs the target
-// format).
-pub(crate) struct Pass {
-    lang: Lang,
-    // The `font` setting, tried first for the CJK face of Japanese labels.
-    font: Option<String>,
-    // The CJK face is installed (Japanese UI, or game titles shown as they are).
-    cjk: bool,
-    ctx: egui::Context,
-    renderer: Option<(wgpu::TextureFormat, egui_wgpu::Renderer)>,
-    // Texture frees owed from the last paint.
-    free: Vec<egui::TextureId>,
-}
-
-pub struct TouchOverlay {
-    pub view: TouchView,
-    pass: Pass,
-}
+use th08_render::gfx::{Overlay, OverlayLayout};
+use th08_ui::scene::{Color, Face, Polygon, Rect, Ring, Round, Scene, Text};
+use th08_ui::text::{LineMetrics, Measure, wrap_lines};
 
 pub(crate) fn label(lang: Lang, c: Ctl, s: Screen) -> &'static str {
     let id = match (c, s) {
@@ -42,207 +24,180 @@ pub(crate) fn label(lang: Lang, c: Ctl, s: Screen) -> &'static str {
     i18n::ui(lang, id)
 }
 
-fn pos(p: [f32; 2]) -> Pos2 {
-    pos2(p[0], p[1])
+const FACE: Face = Face::OverlaySans;
+const PINK: Color = Color::rgb(255, 120, 160);
+const CLEAR: Color = Color::rgba(0, 0, 0, 0);
+
+fn rounded(scene: &mut Scene, rect: Rect, radius: f32, color: Color, stroke: Option<f32>) {
+    scene.round(Round {
+        rect,
+        radius,
+        color,
+        stroke,
+    });
 }
 
-// White / accent with alpha `a` (0–1).
-#[expect(clippy::cast_sign_loss, reason = "alpha is clamped to 0–1 first")]
-pub(crate) fn white(a: f32) -> Color32 {
-    Color32::from_white_alpha((a.clamp(0.0, 1.0) * 255.0) as u8)
+pub(crate) fn circle(
+    scene: &mut Scene,
+    [x, y]: [f32; 2],
+    r: f32,
+    fill: Color,
+    stroke: Option<Ring>,
+) {
+    if fill.0[3] != 0 {
+        rounded(
+            scene,
+            Rect::new(x - r, y - r, 2.0 * r, 2.0 * r),
+            r,
+            fill,
+            None,
+        );
+    }
+    if let Some(Ring { color, width }) = stroke {
+        let outer = r + width / 2.0;
+        rounded(
+            scene,
+            Rect::new(x - outer, y - outer, 2.0 * outer, 2.0 * outer),
+            outer,
+            color,
+            Some(width),
+        );
+    }
 }
 
-#[expect(clippy::cast_sign_loss, reason = "alpha is clamped to 0–1 first")]
-pub(crate) fn accent(a: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 120, 160, (a.clamp(0.0, 1.0) * 255.0) as u8)
+fn centred_text(
+    scene: &mut Scene,
+    measure: &dyn Measure,
+    [x, y]: [f32; 2],
+    text: &str,
+    (size, min, max_width): (f32, f32, f32),
+    color: Color,
+) {
+    let width = measure.width(text, FACE, size);
+    let size = (size * (max_width / width).min(1.0)).max(min);
+    let m = measure.line(FACE, size);
+    scene.text(Text {
+        x: x - measure.width(text, FACE, size) / 2.0,
+        baseline: y + (m.ascent - m.descent) / 2.0,
+        text: text.into(),
+        face: FACE,
+        size,
+        color,
+        ring: None,
+    });
 }
 
-// One button: a circle of radius `r` with its label (shrunk to fit inside), alpha `a`, accent fill when lit.
-pub(crate) fn button(p: &egui::Painter, centre: Pos2, r: f32, text: &str, a: f32, lit: bool) {
-    let fill = if lit {
-        accent(a * 0.7)
-    } else {
-        white(a * 0.18)
-    };
-    p.circle(centre, r, fill, Stroke::new(2.0, white(a * 0.8)));
-    let colour = white(a.max(0.3) * 1.6);
-    let mut size = (r * 0.42).clamp(8.0, 28.0);
-    let width = p
-        .layout_no_wrap(text.to_owned(), FontId::proportional(size), colour)
-        .size()
-        .x;
-    if width > r * 1.7 {
-        size = (size * r * 1.7 / width).max(6.0);
-    }
-    p.text(
-        centre,
-        Align2::CENTER_CENTER,
-        text,
-        FontId::proportional(size),
-        colour,
-    );
-}
-
-impl Pass {
-    pub(crate) fn new(lang: Lang, font: Option<String>) -> Self {
-        let mut p = Self {
-            lang,
-            font,
-            cjk: lang == Lang::Ja,
-            ctx: egui::Context::default(),
-            renderer: None,
-            free: Vec::new(),
-        };
-        p.fresh_context();
-        p
-    }
-
-    // The renderer belonged to the lost device; the next paint makes a new one and a fresh context.
-    pub(crate) fn device_rebuilt(&mut self) {
-        self.renderer = None;
-    }
-
-    fn fresh_context(&mut self) {
-        self.ctx = egui::Context::default();
-        if self.cjk {
-            i18n::install_fonts(&self.ctx, self.font.as_deref());
-        }
-    }
-
-    // `shapes` on a foreground painter over the whole target (1 point = 1 px), then rendered onto it.
-    pub(crate) fn paint(
-        &mut self,
-        t: OverlayTarget<'_>,
-        enc: &mut wgpu::CommandEncoder,
-        label: &str,
-        shapes: impl FnOnce(&egui::Painter),
-    ) {
-        if self.renderer.as_ref().is_none_or(|(f, _)| *f != t.format) {
-            let r =
-                egui_wgpu::Renderer::new(t.device, t.format, egui_wgpu::RendererOptions::default());
-            self.renderer = Some((t.format, r));
-            // A new renderer has no textures: a fresh context sends the font atlas again.
-            self.fresh_context();
-            self.free.clear();
-        }
-        let (w, h) = t.size;
-        let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32))),
-            ..Default::default()
-        };
-        let mut shapes = Some(shapes);
-        let mut out = self.ctx.run_pass(raw, |ctx| {
-            let p = ctx.layer_painter(LayerId::new(Order::Foreground, egui::Id::unique(label)));
-            if let Some(f) = shapes.take() {
-                f(&p);
-            }
-        });
-        let jobs = self.ctx.tessellate(out.shapes, out.pixels_per_point);
-        let (_, renderer) = self.renderer.as_mut().expect("renderer");
-        for id in self.free.drain(..) {
-            renderer.free_texture(&id);
-        }
-        for (id, deltas) in out.textures_delta.set.drain() {
-            for d in &deltas {
-                renderer.update_texture(t.device, t.queue, id, d);
-            }
-        }
-        let desc = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [w, h],
-            pixels_per_point: out.pixels_per_point,
-        };
-        let extra = renderer.update_buffers(t.device, t.queue, enc, &jobs, &desc);
-        if !extra.is_empty() {
-            t.queue.submit(extra);
-        }
-        {
-            let mut pass = enc
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(label),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: t.view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                })
-                .forget_lifetime();
-            renderer.render(&mut pass, &jobs, &desc);
-        }
-        self.free.extend(out.textures_delta.free.drain());
-    }
+pub struct TouchOverlay {
+    pub view: TouchView,
+    lang: Lang,
 }
 
 impl TouchOverlay {
-    pub fn new(lang: Lang, font: Option<String>) -> Self {
+    pub fn new(lang: Lang) -> Self {
         Self {
             view: TouchView::default(),
-            pass: Pass::new(lang, font),
+            lang,
         }
     }
 }
 
-// The shapes of `v` (window px).
-fn touch_shapes(p: &egui::Painter, v: &TouchView, lang: Lang) {
+fn touch_shapes(scene: &mut Scene, v: &TouchView, lang: Lang, measure: &dyn Measure) {
+    let white = Color::WHITE;
+    let stick = |scene: &mut Scene, centre, r, a| {
+        circle(
+            scene,
+            centre,
+            r,
+            white.fade(a * 0.12),
+            Some(Ring {
+                color: white.fade(a * 0.6),
+                width: 2.0,
+            }),
+        );
+    };
     for (c, lit) in &v.controls {
         let a = v.opacity * c.opacity;
-        let centre = pos(c.centre);
-        if c.ctl == Ctl::Move {
-            // The movement zone is invisible (it covers part of the game picture); only the finger / stick shows.
-            continue;
+        let r = c.half[0];
+        match c.ctl {
+            Ctl::Move => {}
+            Ctl::Stick => {
+                stick(scene, c.centre, r, a);
+                circle(scene, c.centre, r * 0.3, white.fade(a * 0.25), None);
+            }
+            _ => {
+                let fill = if *lit {
+                    PINK.fade(a * 0.7)
+                } else {
+                    white.fade(a * 0.18)
+                };
+                circle(
+                    scene,
+                    c.centre,
+                    r,
+                    fill,
+                    Some(Ring {
+                        color: white.fade(a * 0.8),
+                        width: 2.0,
+                    }),
+                );
+                centred_text(
+                    scene,
+                    measure,
+                    c.centre,
+                    label(lang, c.ctl, v.screen),
+                    ((r * 0.42).clamp(8.0, 28.0), 6.0, r * 1.7),
+                    white.fade(a.max(0.3) * 1.6),
+                );
+            }
         }
-        if c.ctl == Ctl::Stick {
-            // The ring always shows; the knob comes with the finger.
-            p.circle(
-                centre,
-                c.half[0],
-                white(a * 0.12),
-                Stroke::new(2.0, white(a * 0.6)),
-            );
-            p.circle_filled(centre, c.half[0] * 0.3, white(a * 0.25));
-            continue;
-        }
-        button(p, centre, c.half[0], label(lang, c.ctl, v.screen), a, *lit);
     }
     if let Some((centre, finger, r)) = v.finger {
         let a = v.opacity;
         if r > 0.0 {
-            p.circle(
-                pos(centre),
-                r,
-                white(a * 0.12),
-                Stroke::new(2.0, white(a * 0.6)),
-            );
-            p.circle_filled(pos(finger), r * 0.35, accent(a * 0.7));
+            stick(scene, centre, r, a);
+            circle(scene, finger, r * 0.35, PINK.fade(a * 0.7), None);
         } else {
-            p.line_segment([pos(centre), pos(finger)], Stroke::new(2.0, white(a * 0.4)));
-            p.circle_stroke(pos(finger), 18.0, Stroke::new(2.0, accent(a)));
+            let [x, y] = centre;
+            let [u, v] = finger;
+            let (dx, dy) = (u - x, v - y);
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 0.0 {
+                let (dx, dy) = (-dy / len, dx / len);
+                scene.polygon(
+                    Polygon::Quad([
+                        [x + dx, y + dy],
+                        [u + dx, v + dy],
+                        [u - dx, v - dy],
+                        [x - dx, y - dy],
+                    ]),
+                    white.fade(a * 0.4),
+                    None,
+                );
+            }
+            circle(
+                scene,
+                finger,
+                18.0,
+                CLEAR,
+                Some(Ring {
+                    color: PINK.fade(a),
+                    width: 2.0,
+                }),
+            );
         }
     }
 }
 
 impl Overlay for TouchOverlay {
-    fn paint(&mut self, t: OverlayTarget<'_>, enc: &mut wgpu::CommandEncoder) {
-        let (v, lang) = (&self.view, self.pass.lang);
-        self.pass
-            .paint(t, enc, "touch overlay", |p| touch_shapes(p, v, lang));
+    fn append(&self, scene: &mut Scene, _: OverlayLayout, measure: &dyn Measure) {
+        touch_shapes(scene, &self.view, self.lang, measure);
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
-
-    // The renderer belonged to the lost device; the next paint makes a new one and a fresh context.
-    fn device_rebuilt(&mut self) {
-        self.pass.renderer = None;
-    }
 }
 
-// Window corner of the input display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Corner {
     TopLeft,
@@ -284,7 +239,7 @@ pub struct InputView {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TransportView {
     pub label: Option<String>,
-    pub strip: Option<[(Action, [f32; 4]); 4]>,
+    pub strip_scale: Option<f32>,
     pub paused: bool,
     // A save write failure or screenshot result, shown at the bottom for a few seconds.
     pub toast: Option<String>,
@@ -293,41 +248,27 @@ pub struct TransportView {
     pub inputs: Option<InputView>,
 }
 
-impl TransportView {
-    fn is_empty(&self) -> bool {
-        self.label.is_none()
-            && self.strip.is_none()
-            && self.toast.is_none()
-            && self.now_playing.is_none()
-            && self.inputs.is_none()
-    }
-}
-
 pub struct TransportOverlay {
     pub view: TransportView,
-    // The safe rect `[x, y, w, h]` (window px) the corners are taken from.
-    pub safe: [f32; 4],
-    pass: Pass,
+    lang: Lang,
 }
 
 impl TransportOverlay {
-    // `cjk`: install the CJK face whatever the UI language (music titles are Japanese without a pack).
-    pub fn new(lang: Lang, font: Option<String>, cjk: bool) -> Self {
-        let mut pass = Pass::new(lang, font);
-        if cjk && !pass.cjk {
-            pass.cjk = true;
-            pass.fresh_context();
-        }
+    pub fn new(lang: Lang) -> Self {
         Self {
             view: TransportView::default(),
-            safe: [0.0; 4],
-            pass,
+            lang,
         }
     }
 }
 
-// The input display: a d-pad of four arrows and the shot / bomb / focus / pause keys, lit while held.
-fn input_shapes(p: &egui::Painter, v: &InputView, safe: [f32; 4], lang: Lang) {
+fn input_shapes(
+    scene: &mut Scene,
+    v: &InputView,
+    safe: [f32; 4],
+    lang: Lang,
+    measure: &dyn Measure,
+) {
     use th08_core::input::{BOMB, DOWN, FOCUS, LEFT, PAUSE, RIGHT, SHOT, UP};
     let a = v.opacity;
     let u = (safe[3] / 32.0).clamp(10.0, 36.0);
@@ -341,21 +282,23 @@ fn input_shapes(p: &egui::Painter, v: &InputView, safe: [f32; 4], lang: Lang) {
         Corner::TopLeft | Corner::TopRight => safe[1] + m,
         Corner::BottomLeft | Corner::BottomRight => safe[1] + safe[3] - h - m,
     };
-    p.rect_filled(
-        Rect::from_min_size(pos2(x, y), vec2(w, h)),
+    rounded(
+        scene,
+        Rect::new(x, y, w, h),
         u * 0.4,
-        Color32::from_black_alpha(white(a * 0.55).a()),
+        Color::BLACK.fade(a * 0.55),
+        None,
     );
-    let on = |bit: u16| v.word & bit != 0;
-    let fill = |lit: bool| {
-        if lit {
-            accent(a * 0.9)
+    let white = Color::WHITE;
+    let fill = |bit| {
+        if v.word & bit != 0 {
+            PINK.fade(a * 0.9)
         } else {
-            white(a * 0.18)
+            white.fade(a * 0.18)
         }
     };
-    let stroke = Stroke::new(1.5, white(a * 0.8));
-    let c = pos2(x + u * 1.7, y + h / 2.0);
+    let line = white.fade(a * 0.8);
+    let (cx, cy) = (x + u * 1.7, y + h / 2.0);
     let s = u * 0.55;
     for (bit, dx, dy) in [
         (UP, 0.0, -1.0),
@@ -363,14 +306,16 @@ fn input_shapes(p: &egui::Painter, v: &InputView, safe: [f32; 4], lang: Lang) {
         (LEFT, -1.0, 0.0),
         (RIGHT, 1.0, 0.0),
     ] {
-        let tip = c + vec2(dx, dy) * (s * 2.6);
-        let base = c + vec2(dx, dy) * (s * 0.9);
-        let side = vec2(-dy, dx) * s;
-        p.add(egui::Shape::convex_polygon(
-            vec![tip, base + side, base - side],
-            fill(on(bit)),
-            stroke,
-        ));
+        let tip = [cx + dx * s * 2.6, cy + dy * s * 2.6];
+        let (bx, by) = (cx + dx * s * 0.9, cy + dy * s * 0.9);
+        scene.polygon(
+            Polygon::Triangle([tip, [bx - dy * s, by + dx * s], [bx + dy * s, by - dx * s]]),
+            fill(bit),
+            Some(Ring {
+                color: line,
+                width: 1.5,
+            }),
+        );
     }
     let keys = [
         (SHOT, "touch_shot"),
@@ -380,179 +325,204 @@ fn input_shapes(p: &egui::Painter, v: &InputView, safe: [f32; 4], lang: Lang) {
     ];
     let (kw, kh) = (u * 2.6, u * 1.3);
     for (i, (bit, id)) in keys.into_iter().enumerate() {
-        let col = (i % 2) as f32;
-        let row = (i / 2) as f32;
-        let r = Rect::from_min_size(
-            pos2(
-                x + u * 3.8 + col * (kw + u * 0.3),
-                y + u * 0.3 + row * (kh + u * 0.2),
-            ),
-            vec2(kw, kh),
-        );
-        p.rect(r, u * 0.3, fill(on(bit)), stroke, egui::StrokeKind::Inside);
-        let text = i18n::ui(lang, id);
-        let mut size = u * 0.7;
-        let tw = p
-            .layout_no_wrap(text.to_owned(), FontId::proportional(size), white(1.0))
-            .size()
-            .x;
-        if tw > kw * 0.9 {
-            size *= kw * 0.9 / tw;
-        }
-        p.text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            text,
-            FontId::proportional(size),
-            white(a.max(0.4)),
+        let x = x + u * 3.8 + (i % 2) as f32 * (kw + u * 0.3);
+        let y = y + u * 0.3 + (i / 2) as f32 * (kh + u * 0.2);
+        let r = Rect::new(x, y, kw, kh);
+        rounded(scene, r, u * 0.3, fill(bit), None);
+        rounded(scene, r, u * 0.3, line, Some(1.5));
+        centred_text(
+            scene,
+            measure,
+            [x + kw / 2.0, y + kh / 2.0],
+            i18n::ui(lang, id),
+            (u * 0.7, 0.0, kw * 0.9),
+            white.fade(a.max(0.4)),
         );
     }
 }
 
-// One strip button: a rounded square with the action's icon drawn as shapes (no font glyphs needed).
-fn strip_button(p: &egui::Painter, a: Action, r: [f32; 4], paused: bool) {
-    let rect = Rect::from_min_size(pos2(r[0], r[1]), vec2(r[2], r[3]));
-    p.rect(
-        rect,
-        r[2] * 0.2,
-        white(0.18),
-        Stroke::new(2.0, white(0.7)),
-        egui::StrokeKind::Inside,
-    );
-    let c = rect.center();
-    let s = r[2] * 0.18;
-    let fill = white(0.9);
-    let tri = |x: f32, right: bool| {
-        let (tip, back) = if right {
-            (x + s, x - s)
-        } else {
-            (x - s, x + s)
-        };
-        egui::Shape::convex_polygon(
-            vec![pos2(back, c.y - s), pos2(tip, c.y), pos2(back, c.y + s)],
+fn strip_button(scene: &mut Scene, a: Action, [x, y, w, h]: [f32; 4], paused: bool) {
+    let rect = Rect::new(x, y, w, h);
+    rounded(scene, rect, w * 0.2, Color::WHITE.fade(0.18), None);
+    rounded(scene, rect, w * 0.2, Color::WHITE.fade(0.7), Some(2.0));
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let s = w * 0.18;
+    let fill = Color::WHITE.fade(0.9);
+    let tri = |scene: &mut Scene, x: f32, dir: f32| {
+        let (tip, back) = (x + dir * s, x - dir * s);
+        scene.polygon(
+            Polygon::Triangle([[back, cy - s], [tip, cy], [back, cy + s]]),
             fill,
-            Stroke::NONE,
-        )
+            None,
+        );
     };
-    let bar = |x: f32| {
-        egui::Shape::rect_filled(
-            Rect::from_center_size(pos2(x, c.y), vec2(s * 0.5, s * 2.0)),
-            0.0,
-            fill,
-        )
+    let bar = |scene: &mut Scene, x: f32| {
+        scene.rect(Rect::new(x - s * 0.25, cy - s, s * 0.5, s * 2.0), fill);
     };
     match a {
-        Action::Pause if paused => {
-            p.add(tri(c.x, true));
-        }
+        Action::Pause if paused => tri(scene, cx, 1.0),
         Action::Pause => {
-            p.add(bar(c.x - s * 0.5));
-            p.add(bar(c.x + s * 0.5));
+            bar(scene, cx - s * 0.5);
+            bar(scene, cx + s * 0.5);
         }
         Action::Step => {
-            p.add(tri(c.x - s * 0.4, true));
-            p.add(bar(c.x + s * 0.9));
+            tri(scene, cx - s * 0.4, 1.0);
+            bar(scene, cx + s * 0.9);
         }
-        Action::Slower => {
-            p.add(tri(c.x - s * 0.5, false));
-            p.add(tri(c.x + s * 0.5, false));
+        Action::Slower | Action::Faster => {
+            let dir = if a == Action::Slower { -1.0 } else { 1.0 };
+            tri(scene, cx - s * 0.5, dir);
+            tri(scene, cx + s * 0.5, dir);
         }
-        Action::Faster => {
-            p.add(tri(c.x - s * 0.5, true));
-            p.add(tri(c.x + s * 0.5, true));
+    }
+}
+
+struct HudText {
+    lines: Vec<String>,
+    size: f32,
+    width: f32,
+    metrics: LineMetrics,
+}
+
+impl HudText {
+    fn new(text: &str, size: f32, max_width: Option<f32>, measure: &dyn Measure) -> Self {
+        let width = |line: &str| measure.width(line, FACE, size);
+        let lines = if let Some(max) = max_width {
+            let mut lines = Vec::new();
+            for line in wrap_lines(text, max, FACE, size, measure) {
+                let mut start = 0;
+                if width(&line) > max {
+                    let mut previous = 0;
+                    for end in line
+                        .char_indices()
+                        .skip(1)
+                        .map(|(i, _)| i)
+                        .chain([line.len()])
+                    {
+                        if previous > start && width(&line[start..end]) > max {
+                            lines.push(line[start..previous].to_owned());
+                            start = previous;
+                        }
+                        previous = end;
+                    }
+                }
+                lines.push(line[start..].to_owned());
+            }
+            lines
+        } else {
+            vec![text.into()]
+        };
+        let width = lines.iter().map(|line| width(line)).fold(0.0, f32::max);
+        Self {
+            lines,
+            size,
+            width,
+            metrics: measure.line(FACE, size),
+        }
+    }
+
+    fn height(&self) -> f32 {
+        self.lines.len() as f32 * self.metrics.height
+    }
+
+    fn draw(self, scene: &mut Scene, [x, y]: [f32; 2], [pad_x, pad_y]: [f32; 2], bg: Color) {
+        rounded(
+            scene,
+            Rect::new(
+                x - pad_x,
+                y - pad_y,
+                self.width + 2.0 * pad_x,
+                self.height() + 2.0 * pad_y,
+            ),
+            self.size * 0.3,
+            bg,
+            None,
+        );
+        for (i, text) in self.lines.into_iter().enumerate() {
+            scene.text(Text {
+                x,
+                baseline: y + self.metrics.ascent + i as f32 * self.metrics.height,
+                text,
+                face: FACE,
+                size: self.size,
+                color: Color::WHITE,
+                ring: None,
+            });
         }
     }
 }
 
 fn transport_shapes(
-    p: &egui::Painter,
+    scene: &mut Scene,
     v: &TransportView,
-    (w, h): (u32, u32),
-    safe: [f32; 4],
+    layout: OverlayLayout,
     lang: Lang,
+    measure: &dyn Measure,
 ) {
+    let [x, y, w, h] = layout.safe;
+    let target_h = layout.size.1 as f32;
     if let Some(i) = &v.inputs {
-        input_shapes(p, i, safe, lang);
+        input_shapes(scene, i, layout.safe, lang, measure);
     }
     if let Some(text) = &v.now_playing {
-        let size = (h as f32 / 30.0).clamp(12.0, 26.0);
-        let g = crate::theme::wrap(
-            p,
-            text.clone(),
-            FontId::proportional(size),
-            white(1.0),
-            w as f32 * 0.6,
-        );
+        let size = (target_h / 30.0).clamp(12.0, 26.0);
+        let block = HudText::new(text, size, Some(w * 0.6), measure);
         let top = v
             .inputs
             .filter(|i| i.corner == Corner::TopLeft)
-            .map_or(0.0, |_| (safe[3] / 32.0).clamp(10.0, 36.0) * 4.2);
-        let at = pos2(safe[0] + size, safe[1] + size * 0.8 + top);
-        let bg = Rect::from_min_size(at, g.size()).expand2(vec2(size * 0.6, size * 0.3));
-        p.rect_filled(bg, size * 0.3, Color32::from_black_alpha(170));
-        p.galley(at, g, white(1.0));
+            .map_or(0.0, |_| (h / 32.0).clamp(10.0, 36.0) * 4.2);
+        block.draw(
+            scene,
+            [x + size, y + size * 0.8 + top],
+            [size * 0.6, size * 0.3],
+            Color::rgba(0, 0, 0, 170),
+        );
     }
-    if let Some(strip) = &v.strip {
+    let strip = v
+        .strip_scale
+        .map(|scale| crate::transport::strip(layout.safe, scale));
+    if let Some(strip) = &strip {
         for (a, r) in strip {
-            strip_button(p, *a, *r, v.paused);
+            strip_button(scene, *a, *r, v.paused);
         }
     }
     if let Some(text) = &v.label {
-        let size = (h as f32 / 18.0).clamp(14.0, 40.0);
-        let y = v
-            .strip
+        let size = (target_h / 18.0).clamp(14.0, 40.0);
+        let block = HudText::new(text, size, None, measure);
+        let y = strip
             .as_ref()
-            .map_or(size * 0.8, |s| s[0].1[1] + s[0].1[3] + size * 0.4);
-        let at = pos2(w as f32 / 2.0, y);
-        let font = FontId::proportional(size);
-        let g = p.layout_no_wrap(text.clone(), font.clone(), white(1.0));
-        let bg = Rect::from_center_size(
-            at + vec2(0.0, g.size().y / 2.0),
-            g.size() + vec2(size, size * 0.4),
+            .map_or(y + size * 0.8, |s| s[0].1[1] + s[0].1[3] + size * 0.4);
+        let at = [x + (w - block.width) / 2.0, y];
+        block.draw(
+            scene,
+            at,
+            [size * 0.5, size * 0.2],
+            Color::rgba(0, 0, 0, 150),
         );
-        p.rect_filled(bg, size * 0.3, Color32::from_black_alpha(150));
-        p.text(at, Align2::CENTER_TOP, text, font, white(1.0));
     }
     if let Some(text) = &v.toast {
-        let size = (h as f32 / 26.0).clamp(12.0, 28.0);
-        let g = crate::theme::wrap(
-            p,
-            text.clone(),
-            FontId::proportional(size),
-            white(1.0),
-            w as f32 * 0.8,
+        let size = (target_h / 26.0).clamp(12.0, 28.0);
+        let block = HudText::new(text, size, Some(w * 0.8), measure);
+        let at = [
+            x + (w - block.width) / 2.0,
+            y + h - block.height() - size * 1.5,
+        ];
+        block.draw(
+            scene,
+            at,
+            [size * 0.6, size * 0.3],
+            Color::rgba(120, 20, 20, 210),
         );
-        let at = pos2(
-            (w as f32 - g.size().x) / 2.0,
-            h as f32 - g.size().y - size * 1.5,
-        );
-        let bg = Rect::from_min_size(at, g.size()).expand2(vec2(size * 0.6, size * 0.3));
-        p.rect_filled(
-            bg,
-            size * 0.3,
-            Color32::from_rgba_unmultiplied(120, 20, 20, 210),
-        );
-        p.galley(at, g, white(1.0));
     }
 }
 
 impl Overlay for TransportOverlay {
-    fn paint(&mut self, t: OverlayTarget<'_>, enc: &mut wgpu::CommandEncoder) {
-        if self.view.is_empty() {
-            return;
-        }
-        let (v, size, safe, lang) = (&self.view, t.size, self.safe, self.pass.lang);
-        self.pass.paint(t, enc, "port hud", |p| {
-            transport_shapes(p, v, size, safe, lang);
-        });
+    fn append(&self, scene: &mut Scene, layout: OverlayLayout, measure: &dyn Measure) {
+        transport_shapes(scene, &self.view, layout, self.lang, measure);
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
-    }
-
-    fn device_rebuilt(&mut self) {
-        self.pass.renderer = None;
     }
 }
 

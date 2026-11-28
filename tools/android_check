@@ -17,6 +17,13 @@ export ANDROID_NDK_HOME=$NDK ANDROID_NDK_ROOT=$NDK
 export CC_aarch64_linux_android=$BIN/$TRIPLE$API-clang CXX_aarch64_linux_android=$BIN/$TRIPLE$API-clang++
 export AR_aarch64_linux_android=$BIN/llvm-ar CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$BIN/$TRIPLE$API-clang
 cd "$(dirname "$0")/.." || exit 1
+tree=$(cargo tree --locked --target "$TRIPLE" --workspace -e normal,build --prefix none) || exit 1
+bad=$(sort -u <<< "$tree" | grep -E '^(egui[^ ]*|epaint[^ ]*|ecolor|emath|slint[^ ]*|i-slint[^ ]*) v')
+if [[ -n $bad ]]; then
+  echo "android FAILED (desktop UI dependencies)"
+  echo "$bad"
+  exit 1
+fi
 out=$(cargo check --release --workspace --lib --target $TRIPLE 2>&1); rc=$?
 [[ -n ${V:-} ]] && echo "$out"
 w=$(grep -cE '^(warning|error)' <<< "$out")

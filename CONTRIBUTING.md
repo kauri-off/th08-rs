@@ -73,7 +73,7 @@ Each listed session must be present and reproduce its reference trace. Keep `met
 The original draw logs are for manual investigation and can be generated from a saved session with
 `re/tools/play_session.sh /path/to/session --drawlog --out /path/to/scratch`.
 
-Run a full local check with `tools/batch_job NAME` through the queue, or `tools/batch_job run NAME` directly.
+Run the full replay batch with `tools/batch_job NAME`.
 Set `TH08_BATCH_LIMIT=1` for one recording from each set. Limited runs and runs with uncommitted tracked
 changes do not qualify for `tools/release_gate`. Per-recording reports and the checked commit are under
 `target/batch_NAME/`. The CI check `tools/test_batch` exercises the scripts with synthetic recordings.
@@ -130,8 +130,9 @@ with `live: true` is shown in the in-game port menu, which only writes `Settings
 ### Worktree checks
 
 Run `tools/check NAME` from a clean worktree to check its committed tree. A successful check records
-a stamp in the main checkout's gitignored `devdata/checks/`. Set `QEMU_PORT` to the emulator port if
-the check requires Android. The main checkout can use the stamp with `tools/land BRANCH`.
+a tree stamp in the main checkout's gitignored `devdata/checks/` after the main checks and any
+required emulator check pass. Set `QEMU_PORT` to the emulator port if the check requires Android.
+The main checkout can use the stamp with `tools/land BRANCH`.
 
 The CJK font subset `i18n/fonts/*.otf` is generated (`tools/i18n_font_subset`); `.gitattributes` names a merge driver
 that regenerates it instead of conflicting. Register it once per clone with `tools/land --setup`.
@@ -162,7 +163,7 @@ Arch (`pacman`).
 | `windows-exe` on Windows | the MSVC build tools (`x86_64-pc-windows-msvc`, as in the release workflow) |
 | `linux-appimage` | `curl` (xtask downloads appimagetool 1.9.1, sha256-pinned) |
 | `web` | `cargo install wasm-bindgen-cli --version 0.2.129` (must equal `wasm-bindgen` in `Cargo.lock`) |
-| `android-apk`, `tools/android_check` | JDK 17 (apt `openjdk-17-jdk`, pacman `jdk17-openjdk`); Android SDK with `platforms;android-36`, `build-tools;36.0.0`, `ndk;27.1.12297006` (`ANDROID_SDK`, else `ANDROID_HOME`, else `~/.local/share/android-sdk/Sdk`). Gradle comes from `android/gradlew` |
+| `android-apk`, `tools/android_check` | JDK 17 (apt `openjdk-17-jdk`, pacman `jdk17-openjdk`); Android SDK with `platforms;android-37.2`, `build-tools;36.0.0`, `ndk;27.1.12297006` (`ANDROID_SDK`, else `ANDROID_HOME`, else `~/.local/share/android-sdk/Sdk`). Gradle comes from `android/gradlew` |
 | Android emulator checks | the SDK `emulator` and an x86_64 system image (`--abi x86_64`), `adb` |
 | `tools/xplat_replays` | `rustup target add wasm32-wasip1`, `wasmtime`, apt `qemu-user` / pacman `qemu-user`, the NDK above, wine for the Windows run |
 | `tools/fmath_xplat/run.sh` | `node` (apt / pacman `nodejs`), `qemu-user`, the NDK |

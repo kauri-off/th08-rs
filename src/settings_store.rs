@@ -155,6 +155,7 @@ impl Row {
         changed
     }
 
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn error(&self) -> Option<String> {
         (!self.value.is_unset()).then(|| self.e.check(&self.value.text()).err())?
     }
@@ -271,6 +272,7 @@ impl SettingsStore {
     }
 
     // Writes port.cfg even with no row edited: it also drops the developer keys the file holds.
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn write_all(&self) {
         let changes = self.changes();
         if !changes.is_empty() || self.dirs.config.is_some() {
@@ -288,18 +290,18 @@ impl SettingsStore {
         m
     }
 
-    // The port menu's settings tabs: the groups with shown rows, Sound first.
+    // The port menu's settings tabs: the groups with shown rows, in display order.
     pub fn live_tabs(&self) -> Vec<Group> {
-        const FIRST: [Group; 5] = [
+        const ORDER: [Group; 5] = [
+            Group::Touch,
             Group::Sound,
             Group::Display,
-            Group::Accessibility,
-            Group::Touch,
             Group::Language,
+            Group::Accessibility,
         ];
-        FIRST
+        ORDER
             .iter()
-            .chain(Group::ALL.iter().filter(|g| !FIRST.contains(g)))
+            .chain(Group::ALL.iter().filter(|g| !ORDER.contains(g)))
             .copied()
             .filter(|&g| !self.live_rows(g).is_empty())
             .collect()
@@ -308,7 +310,20 @@ impl SettingsStore {
     // Keys of the shown rows of group `g`, in table order.
     pub fn live_rows(&self, g: Group) -> Vec<&'static str> {
         (0..self.rows.len())
-            .filter(|&i| self.rows[i].e.group == g && self.shown(i))
+            .filter(|&i| {
+                self.shown(i) && {
+                    let e = self.rows[i].e;
+                    let section = match e.key {
+                        "pause_unfocused"
+                        | "input_display"
+                        | "input_display_opacity"
+                        | "screenshot_size" => Group::Accessibility,
+                        "brightness" | "color_filter" => Group::Display,
+                        _ => e.group,
+                    };
+                    section == g
+                }
+            })
             .map(|i| self.rows[i].e.key)
             .collect()
     }
@@ -400,6 +415,7 @@ impl SettingsStore {
         self.rows.iter_mut().find(|r| r.e.key == key).unwrap()
     }
 
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn game_dir(&self) -> String {
         self.row("game_dir").value.text()
     }
@@ -435,6 +451,7 @@ impl SettingsStore {
     }
 
     // Active Cheats rows as edited on screen (keys).
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn active_cheats(&self) -> Vec<&'static str> {
         self.rows
             .iter()
@@ -443,6 +460,7 @@ impl SettingsStore {
             .collect()
     }
 
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn reset(&mut self) {
         for r in self.rows.iter_mut().filter(|r| r.e.key != "game_dir") {
             r.set(r.default_value());

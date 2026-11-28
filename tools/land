@@ -165,6 +165,30 @@ selftest() {
   out=$("$R/tools/land" h)
   ok '[[ $out == *"is light, needs full"* && $out == *"h landed (full)"* ]]' "stamp below the needed level rejected"
 
+  wt e2
+  mkdir -p "$T/wt-e2/tools/android"
+  cat > "$T/wt-e2/tools/android/menu_check" <<'EOF'
+#!/bin/bash
+[[ $PROBE == 0 && $SCENE_SCROLL == 0 && $TH08_REQUIRE_DATA == 1 && $QEMU_PORT == 5884 ]] || exit 2
+mkdir -p devdata
+touch devdata/emulator-ran
+[[ -f devdata/emulator-pass ]]
+EOF
+  chmod +x "$T/wt-e2/tools/android/menu_check"
+  commit "$T/wt-e2" emulator
+  local emu_tree emu_stamp check_rc
+  emu_tree=$(g "$T/wt-e2" rev-parse 'HEAD^{tree}')
+  emu_stamp=$R/devdata/checks/$emu_tree.pass
+  check_rc=0
+  out=$(cd "$T/wt-e2" && QEMU_PORT=5884 PROBE=1 SCENE_SCROLL=1 tools/check emulator) || check_rc=$?
+  ok '[[ $check_rc == 1 && $out == *"main checks PASS"* && $out == *"FAIL: menu_check"* && -e $T/wt-e2/devdata/emulator-ran && ! -e $emu_stamp ]]' \
+    "emulator failure leaves the tree unstamped after main checks pass"
+  touch "$T/wt-e2/devdata/emulator-pass"
+  ok '(cd "$T/wt-e2" && QEMU_PORT=5884 TH08_CHECK_JOB=direct tools/check emulator) && grep -Fxq "tree: $emu_tree" "$emu_stamp" && grep -Fxq "emu: direct" "$emu_stamp"' \
+    "emulator success stamps the exact tree"
+  out=$("$R/tools/land" e2)
+  ok '[[ $out == *"e2 landed (light)"* && ! -d $T/wt-e2 ]]' "land accepts a direct emulator stamp"
+
   if [[ -n $font ]]; then
     wt f; sed -i 's/^z = .*/z = "語鬱"/' "$T/wt-f/i18n/ja.toml"; "$T/wt-f/tools/i18n_font_subset" > /dev/null; commit "$T/wt-f" f
     sed -i 's/^a = .*/a = "日本麒"/' "$R/i18n/ja.toml"; "$R/tools/i18n_font_subset" > /dev/null; commit "$R" font-m

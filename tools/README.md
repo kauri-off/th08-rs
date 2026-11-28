@@ -5,7 +5,7 @@ arguments); every `th08-tools` bin has a one-line `//!` header and `--help` / a 
 needs: `tools/check_level`, explained in [CONTRIBUTING.md](../CONTRIBUTING.md#checks).
 
 **Who:** *all* = any contributor; *data* = needs your own game files (`TH08_DIR`); *maintainer* = the maintainer's
-machine only (systemd user session, local replay sets in `packaging/local/local.env`, worktree workflow).
+worktree workflow or local replay sets in `packaging/local/local.env`.
 
 ## Scripts (`tools/`)
 
@@ -27,7 +27,7 @@ machine only (systemd user session, local replay sets in `packaging/local/local.
 | `batch_run SET OUT` | data + replay sets | one replay set (`$TH08_EXT_REPLAYS/SET`) against `batch/SET.identical` |
 | `android/cargo_android.sh` | all | `libth08.so` per ABI with the NDK (used by the Gradle build) |
 | `android/run_debug.sh` | all | debug APK on an emulator: build, install, run, screenshot |
-| `android/menu_check` | data | in-game menu on an emulator with real touch, egui and Slint: one tap must present its screen (card, Settings, tab, back, confirm, resume); `tools/check` runs it for UI changes |
+| `android/menu_check` | data | Scene port menu on an emulator with real touch, keyboard and gamepad events. Each input must present its screen (card, Settings, tab, Android Back, confirm, resume). Set `SCENE_SCROLL=1` to check compact tabs and scroll inertia after resizing. `tools/check` runs the transition check when required. |
 | `android/ui_matrix.py` | all | Android launcher on an emulator with real gestures across orientation, language, theme, font scale and cut-out; reachability, value-guard and layout checks, contact sheets (`--port`, default `$QEMU_PORT`) |
 | `android/build_apk.sh` | all | convenience wrapper; `cargo xtask dist --target android-apk` is the supported way |
 | `private_sessions [NAME]` | maintainer | prints where the maintainer's two human sessions are (`TH08_PRIVATE_SESSIONS`, else `devdata/sessions` of the main checkout); exit 1 when absent |
@@ -53,8 +53,7 @@ cross-target check plays.
 | `replayvideo` | data + GPU | a replay or demo to video (ffmpeg) or PNG + WAV |
 | `launchershot` | all | the launcher screen to a PNG, off-screen |
 | `portmenushot` | data + GPU | the in-game port menu over a game frame to a PNG |
-| `uishots` | all (+ GPU for PNGs) | every launcher view and port-menu page × size × OS scale × language over a fixture save / game folder; the layout check (clipped / overlapping text, mid-word breaks, glued words, stock egui visuals, old colours) exits 1 on any issue; with `OUT_DIR` also the PNGs, `index.html` and `sheet_*.png` contact sheets (`tools/offscreen`) |
-| `uitextsheet` | GPU | blind comparison sheets of the same UI strings from the Scene renderer, Slint and egui (`OUT_DIR`: `sheet_*.png`, `zoom_*.png`, `KEY.txt`) |
+| `uishots` | all (+ GPU for PNGs) | every launcher view and Scene port-menu page × size × OS scale × language over a fixture save / game folder; the layout check (text fit, focus, hit targets and launcher styling) exits 1 on any issue; with `OUT_DIR` also the PNGs, `index.html` and `sheet_*.png` contact sheets (`tools/offscreen`) |
 | `anmview` | data | ANM textures to PNG with sprite rects; `--dis` prints the scripts |
 | `eclview` | data | disassembles an `.ecl` file |
 | `stdview` | data | prints an `.std` file |

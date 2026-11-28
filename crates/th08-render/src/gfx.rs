@@ -230,10 +230,20 @@ struct Batch {
 // Port-only UI drawn onto the window target after the blit, never into the 640×480 frame: the
 // frame texture is what `capture_screen` (12 §1) copies, so overlay pixels must stay out of it.
 pub trait Overlay {
-    fn paint(&mut self, gfx: OverlayTarget<'_>, enc: &mut wgpu::CommandEncoder);
+    fn append(
+        &self,
+        scene: &mut th08_ui::scene::Scene,
+        layout: OverlayLayout,
+        measure: &dyn th08_ui::text::Measure,
+    );
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
-    // After `Gfx::rebuild`: GPU objects made on the old device are dead and must be made again.
-    fn device_rebuilt(&mut self) {}
+}
+
+#[derive(Clone, Copy)]
+pub struct OverlayLayout {
+    pub size: (u32, u32),
+    pub safe: [f32; 4],
+    pub frame: [f32; 4],
 }
 
 // What an overlay draws with: the device and the window-sized target (surface or the scaled `--shot` texture).
@@ -496,6 +506,7 @@ pub struct Gfx {
     font: Option<String>,
     // Port UI scenes: made with the device, so no menu transition makes a GPU object.
     scene: Option<crate::scene_draw::SceneRenderer>,
+    overlay_scene: th08_ui::scene::Scene,
 }
 
 // Texture × diffuse (05 §12.4 stage 0 MODULATE), alpha test ALPHAREF 4 / GREATEREQUAL, then 06 §10.1 step 3 fog mix.
@@ -1299,6 +1310,7 @@ impl Gfx {
             config,
             gpu,
             scene,
+            overlay_scene: th08_ui::scene::Scene::new(1.0),
             depth: None,
             depth_test: false,
             textures: Vec::new(),
@@ -1329,7 +1341,7 @@ impl Gfx {
         &self.instance
     }
 
-    // Number of `rebuild`s so far: a caller holding its own GPU objects (egui renderer) remakes them when it changes.
+    // Number of `rebuild`s so far: a caller holding its own GPU objects remakes them when it changes.
     pub fn generation(&self) -> u32 {
         self.generation
     }
@@ -1385,12 +1397,7 @@ impl Gfx {
         self.reconfigure();
         self.reupload();
         self.generation += 1;
-        for o in [&mut self.overlay, &mut self.hud, &mut self.overlay_top]
-            .into_iter()
-            .flatten()
-        {
-            o.device_rebuilt();
-        }
+        self.set_scene_font();
         Ok(())
     }
 
@@ -2270,17 +2277,20 @@ impl Gfx {
         let mut enc = encoder(&self.device);
         self.render_frame(&mut enc);
         self.blit(&mut enc, &target, self.config.width, self.config.height);
-        self.paint_overlay(&mut enc, &target, (self.config.width, self.config.height));
+        self.paint_overlay(
+            &mut enc,
+            &target,
+            (self.config.width, self.config.height),
+            true,
+        );
         self.queue.submit([enc.finish()]);
         self.queue.present(frame);
         self.clear_batches();
     }
 
-    // Port UI over a held game (port menu): the last rendered 640×480 frame blitted again, then
-    // `paint` on the window target; no batches run, the frame texture is untouched. False: no frame was presented.
-    pub fn present_last(
+    fn paint_held(
         &mut self,
-        paint: impl FnOnce(OverlayTarget<'_>, &mut wgpu::CommandEncoder),
+        paint: impl FnOnce(&mut Self, &wgpu::TextureView, &mut wgpu::CommandEncoder),
     ) -> bool {
         self.recover_if_lost();
         let Some(frame) = self.acquire() else {
@@ -2290,31 +2300,18 @@ impl Gfx {
         let mut enc = encoder(&self.device);
         let size = (self.config.width, self.config.height);
         self.blit(&mut enc, &target, size.0, size.1);
-        let t = OverlayTarget {
-            device: &self.device,
-            queue: &self.queue,
-            view: &target,
-            format: self.config.format,
-            size,
-            frame: self.frame_rect(size.0, size.1),
-        };
-        paint(t, &mut enc);
+        paint(self, &target, &mut enc);
         self.queue.submit([enc.finish()]);
         self.queue.present(frame);
         self.presented();
         true
     }
 
-    // `present_last` with `scene` drawn over the held frame.
+    // Draws `scene` over the held frame.
     pub fn present_scene(&mut self, scene: &th08_ui::scene::Scene) -> bool {
-        let mut r = self.scene.take();
-        let shown = self.present_last(|t, enc| {
-            if let Some(r) = &mut r {
-                r.draw(scene, &t, enc);
-            }
-        });
-        self.scene = r;
-        shown
+        self.paint_held(|g, view, enc| {
+            g.draw_scene(scene, view, (g.config.width, g.config.height), enc);
+        })
     }
 
     // `scene` drawn on `view`, for tools and tests with no window.
@@ -2342,16 +2339,11 @@ impl Gfx {
         self.scene.as_mut()
     }
 
-    // `present_last` with this device's own overlays (held replay frame).
+    // Redraws the held frame and this device's overlays.
     pub fn present_held(&mut self) -> bool {
-        let (mut a, mut b) = (self.overlay.take(), self.hud.take());
-        let shown = self.present_last(|t, enc| {
-            for o in [&mut a, &mut b].into_iter().flatten() {
-                o.paint(t, enc);
-            }
-        });
-        (self.overlay, self.hud) = (a, b);
-        shown
+        self.paint_held(|g, view, enc| {
+            g.paint_overlay(enc, view, (g.config.width, g.config.height), false);
+        })
     }
 
     fn paint_overlay(
@@ -2359,21 +2351,46 @@ impl Gfx {
         enc: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
         size: (u32, u32),
+        include_top: bool,
     ) {
-        let frame = self.frame_rect(size.0, size.1);
-        for o in [&mut self.overlay, &mut self.hud, &mut self.overlay_top]
-            .into_iter()
-            .flatten()
+        let layout = OverlayLayout {
+            size,
+            frame: self.frame_rect(size.0, size.1),
+            safe: self.safe.rect(size.0, size.1),
+        };
+        let Some(renderer) = &mut self.scene else {
+            return;
+        };
+        let scene = &mut self.overlay_scene;
+        scene.cmds.clear();
+        // One draw keeps the shared vertex upload valid through submission.
+        for o in [
+            self.overlay.as_deref(),
+            self.hud.as_deref(),
+            self.overlay_top.as_deref().filter(|_| include_top),
+        ]
+        .into_iter()
+        .flatten()
         {
+            o.append(scene, layout, renderer.measure());
+        }
+        if !scene.cmds.is_empty() {
             let t = OverlayTarget {
                 device: &self.device,
                 queue: &self.queue,
                 view,
                 format: self.config.format,
                 size,
-                frame,
+                frame: layout.frame,
             };
-            o.paint(t, enc);
+            renderer.draw(scene, &t, enc);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_scene_font(&mut self) {
+        if let Some(r) = &mut self.scene {
+            r.set_fallback(crate::text::system_font(self.font.as_deref()));
         }
     }
 
@@ -2517,7 +2534,7 @@ impl Gfx {
         let mut enc = encoder(&self.device);
         let target = view(&t);
         self.blit(&mut enc, &target, w, h);
-        self.paint_overlay(&mut enc, &target, (w, h));
+        self.paint_overlay(&mut enc, &target, (w, h), true);
         self.read_texture(enc, &t)
     }
 
@@ -2601,7 +2618,7 @@ impl Gfx {
             });
             let target = view(&t);
             self.blit(&mut enc, &target, w, h);
-            self.paint_overlay(&mut enc, &target, (w, h));
+            self.paint_overlay(&mut enc, &target, (w, h), true);
             t
         });
         let src = scaled.as_ref().unwrap_or(&self.gpu.frame);
@@ -2976,6 +2993,8 @@ impl th08_out::drawlist::Renderer for Gfx {
     fn set_font(&mut self, font: Option<&str>) {
         self.font = font.map(str::to_owned);
         self.text = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.set_scene_font();
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {

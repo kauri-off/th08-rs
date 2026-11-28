@@ -16,9 +16,7 @@ use super::{Manager, Outcome, Report};
 // The in-memory folder a job builds under; emptied after each job.
 pub const CONFIG: &str = "/th08";
 
-// Requests in flight at once, and rounds before a job gives up (a language chain needs about ten).
 const PARALLEL: usize = 8;
-const MAX_ROUNDS: usize = 40;
 const NOT_FETCHED: &str = "not fetched yet";
 
 #[expect(clippy::needless_pass_by_value, reason = "a map_err callback")]
@@ -31,32 +29,42 @@ fn js_err(e: JsValue) -> String {
         .unwrap_or_else(|| format!("{e:?}"))
 }
 
-async fn fetch_once(url: &str) -> Result<Vec<u8>, String> {
-    let w = web_sys::window().ok_or("no window")?;
+enum FetchError {
+    Http(u16),
+    Transport(String),
+}
+
+async fn fetch_once(url: &str) -> Result<Vec<u8>, FetchError> {
+    let transport = |e| FetchError::Transport(js_err(e));
+    let w = web_sys::window().ok_or_else(|| FetchError::Transport("no window".into()))?;
     let resp: web_sys::Response = JsFuture::from(w.fetch_with_str(url))
         .await
-        .map_err(js_err)?
+        .map_err(transport)?
         .dyn_into()
-        .map_err(js_err)?;
+        .map_err(transport)?;
     if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(FetchError::Http(resp.status()));
     }
-    let buf = JsFuture::from(resp.array_buffer().map_err(js_err)?)
+    let buf = JsFuture::from(resp.array_buffer().map_err(transport)?)
         .await
-        .map_err(js_err)?;
+        .map_err(transport)?;
     Ok(Uint8Array::new(&buf).to_vec())
 }
 
 // Two attempts for a dropped connection; an HTTP status is final.
 async fn fetch(url: String) -> Result<Vec<u8>, String> {
-    match fetch_once(&url).await {
-        Err(e) if !e.starts_with("HTTP ") => fetch_once(&url).await,
-        r => r,
-    }
+    let response = match fetch_once(&url).await {
+        Err(FetchError::Transport(_)) => fetch_once(&url).await,
+        response => response,
+    };
+    response.map_err(|e| match e {
+        FetchError::Http(status) => format!("HTTP {status}"),
+        FetchError::Transport(message) => message,
+    })
 }
 
 // Fetches `urls`, `PARALLEL` at a time, into the client's responses; `done` counts finished requests.
-async fn fetch_all(c: &Client, urls: Vec<String>, mut done: impl FnMut()) {
+async fn fetch_all(c: &Client, urls: &[String], mut done: impl FnMut()) {
     for chunk in urls.chunks(PARALLEL) {
         let promises: Array = chunk
             .iter()
@@ -98,24 +106,19 @@ async fn fetch_all(c: &Client, urls: Vec<String>, mut done: impl FnMut()) {
 async fn rounds<T>(
     c: &Client,
     r: &Report,
-    mut job: impl FnMut() -> anyhow::Result<T>,
+    job: impl FnMut() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let (mut done, mut total) = (0, 0);
-    for _ in 0..MAX_ROUNDS {
-        let out = job();
-        let pending = c.take_pending();
-        if pending.is_empty() {
-            return out;
-        }
-        total += pending.len();
+    let mut done = 0;
+    c.fetch_rounds(job, async |pending| {
+        let total = done + pending.len();
         r.files(done, total);
         fetch_all(c, pending, || {
             done += 1;
             r.files(done, total);
         })
         .await;
-    }
-    anyhow::bail!("the server's files did not settle after {MAX_ROUNDS} rounds")
+    })
+    .await
 }
 
 // Lets the page draw (the build that follows holds the event loop for a while).
@@ -207,16 +210,7 @@ impl Manager {
     pub fn load_list(&self) -> bool {
         self.start("", |r| async move {
             let c = Client::new();
-            match rounds(&c, &r, || manage::server_languages(&c)).await {
-                Ok(l) => {
-                    super::lock(&r.state).server = Some(l);
-                    None
-                }
-                Err(e) => Some(Outcome::Failed {
-                    lang: "thpatch.net".into(),
-                    error: format!("{e:#}"),
-                }),
-            }
+            r.finish_list(rounds(&c, &r, || manage::server_languages(&c)).await)
         })
     }
 
