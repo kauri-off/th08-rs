@@ -96,16 +96,11 @@ enum Shell {
 }
 
 enum UserEvent {
-    #[cfg(target_os = "android")]
-    Back,
     Ready(Box<Running>),
     // The window's GPU device is ready.
     Gfx(Box<Gfx>),
     // Start-up failed; `gfx` is a fresh device for the error screen (None: no GPU, a message box instead).
-    Failed {
-        msg: String,
-        gfx: Option<Box<Gfx>>,
-    },
+    Failed { msg: String, gfx: Option<Box<Gfx>> },
 }
 
 // The `Failed` event for a start-up error: the error screen needs a new device, the failed load consumed the old one.
@@ -303,6 +298,8 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         crate::icon::created(&window);
         self.window = Some(window.clone());
+        #[cfg(target_os = "android")]
+        crate::platform::back::bind(&window);
         let display = el.owned_display_handle();
         self.display_handle = Some(display.clone());
         let vsync = self.setup.vsync;
@@ -346,11 +343,6 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
         let fix = surface_fix(self.step_gen, self.surface_gen, self.suspended);
         match ev {
-            #[cfg(target_os = "android")]
-            UserEvent::Back => {
-                log::info!("back: OnBackInvokedCallback");
-                self.back(el);
-            }
             UserEvent::Ready(mut r) => {
                 self.fix_surface(gfx(&mut r.ctx), fix);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -536,6 +528,11 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::RedrawRequested => {
                 self.refresh_safe(false);
                 self.refresh_pads();
+                #[cfg(target_os = "android")]
+                for _ in 0..crate::platform::back::take() {
+                    log::info!("back: OnBackInvokedCallback");
+                    self.back(el);
+                }
             }
             // Web: a hidden tab may be discarded without another event; score.dat is written now.
             #[cfg(target_arch = "wasm32")]
@@ -2342,10 +2339,6 @@ pub fn run_android(
         .with_android_app(android)
         .build()
         .expect("event loop");
-    let proxy = el.create_proxy();
-    crate::platform::back::bind(move || {
-        let _ = proxy.send_event(UserEvent::Back);
-    });
     run_on(el, Some(source), s, false);
 }
 

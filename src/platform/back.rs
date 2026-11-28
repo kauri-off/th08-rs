@@ -1,12 +1,18 @@
 //! Android OnBackInvokedCallback: the game activity's Back (gesture, button) as a callback into the event loop.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+static PENDING: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+// Binds Android Back to a window redraw so winit processes the wake.
 #[cfg(target_os = "android")]
-pub fn bind(back: impl Fn() + Send + Sync + 'static) {
-    if android::BACK.set(Box::new(back)).is_ok() && android::register().is_none() {
+pub fn bind(window: &std::sync::Arc<winit::window::Window>) {
+    if android::WINDOW
+        .set(std::sync::Arc::downgrade(window))
+        .is_ok()
+        && android::register().is_none()
+    {
         log::warn!("back callback: nativeBack not bound, KEYCODE_BACK only");
     }
 }
@@ -16,18 +22,25 @@ pub fn callback_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
+// The Back presses since the last call.
+pub fn take() -> u32 {
+    PENDING.swap(0, Ordering::AcqRel)
+}
+
 #[cfg(target_os = "android")]
 mod android {
     use jni::objects::JClassLoader;
     use jni::refs::LoaderContext;
     use jni::{NativeMethod, jni_sig, jni_str};
-    use std::sync::OnceLock;
+    use std::sync::{OnceLock, Weak};
+    use winit::window::Window;
 
-    pub static BACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+    pub static WINDOW: OnceLock<Weak<Window>> = OnceLock::new();
 
     extern "system" fn native_back(_: *mut jni::sys::JNIEnv, _: jni::sys::jclass) {
-        if let Some(back) = BACK.get() {
-            back();
+        if let Some(window) = WINDOW.get().and_then(Weak::upgrade) {
+            super::PENDING.fetch_add(1, super::Ordering::AcqRel);
+            window.request_redraw();
         }
     }
 
