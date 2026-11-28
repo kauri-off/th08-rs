@@ -1,6 +1,8 @@
 //! Window and message loop on winit (00 §1, §2: WinMain 0x4418C0, `Frame_Run` 0x441E70 pacing); plus debug run modes.
 
-use crate::launcher::{Action, Folder, Screen, View};
+use crate::launcher::Action;
+#[cfg(not(target_os = "android"))]
+use crate::launcher::{Folder, Screen, View};
 use crate::pacer::{Pacer, Tick};
 use crate::platform::transition;
 use crate::settings::Settings;
@@ -41,8 +43,6 @@ struct Running {
     wake: Option<Instant>,
     // While held: the last picture must be presented again (hold, resize, transport input, port menu closed).
     held_dirty: bool,
-    // The Slint menu window; lives as long as the game, between port menus.
-    slint_menu: Option<Box<crate::slintui::menu::Menu>>,
     // Practice slow motion: index into `transport::SLOW`; 0 = 1×.
     slow: usize,
     // BGM starts seen by the sound device (`now_playing` on), titles by file stem, the toast and when it goes.
@@ -73,6 +73,7 @@ struct ReplayTransport {
 }
 
 // An egui screen on a device of its own (launcher, error, loading frame).
+#[cfg(not(target_os = "android"))]
 struct Ui {
     gfx: Box<Gfx>,
     screen: Screen,
@@ -83,12 +84,14 @@ struct Ui {
 // pad Select or a resume from the background (in a stage); Quit / close from any state.
 enum Shell {
     // The launcher screen (also the saved `launcher = off` wait).
+    #[cfg(not(target_os = "android"))]
     Setup(Box<Ui>),
     // A start-up step runs: the window's device, then th08.dat / audio (its one "Loading" frame is already drawn).
     Loading,
     Running(Box<Running>),
     // The port menu over the game's last frame; the game's pacer is suspended and its audio held.
     PortMenu(Box<Running>, Box<crate::platform::portmenu::PortMenu>),
+    #[cfg(not(target_os = "android"))]
     Error(Box<Ui>),
 }
 
@@ -139,8 +142,10 @@ struct App {
     // launcher: `game_dir` at Play.
     source: Option<Source>,
     // Show Setup first (else load at once).
+    #[cfg(not(target_os = "android"))]
     launcher: bool,
     // Saved `launcher = off`: when the game starts unless Shift was held (set at the first Waiting redraw).
+    #[cfg(not(target_os = "android"))]
     auto_at: Option<Instant>,
     // Between `Suspended` and the next `Resumed` (no surface, no logic frames).
     suspended: bool,
@@ -270,7 +275,6 @@ async fn load(source: Source, gfx: Gfx, s: Settings) -> anyhow::Result<Box<Runni
         stats,
         volume: Some(volume),
         quit: None,
-        slint_menu: None,
     }))
 }
 
@@ -321,6 +325,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let n = r.ctx.save_from_clone().len();
                 log::info!("suspend: score.dat saved from a World clone ({n} bytes)");
             }
+            #[cfg(not(target_os = "android"))]
             Shell::Setup(ui) | Shell::Error(ui) => ui.gfx.detach(),
             Shell::Loading => {}
         }
@@ -371,6 +376,7 @@ impl ApplicationHandler<UserEvent> for App {
                 crate::platform::framerate::request_60(self.window());
                 self.refresh_display();
                 gfx.safe = self.read_safe();
+                #[cfg(not(target_os = "android"))]
                 if self.launcher {
                     let view = {
                         let m = crate::launcher::Model::new(&self.setup, self.folder());
@@ -381,12 +387,18 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     };
                     self.shell = Shell::Setup(self.ui(gfx, view));
-                } else {
-                    let source = self.source.clone().expect("direct start has a source");
-                    let s = self.setup.clone();
-                    let screen = (!s.is_tool_run()).then(|| self.screen(&gfx, View::Loading));
-                    self.start_load(el, gfx, screen, s, source);
+                    return;
                 }
+                let source = self.source.clone().expect("direct start has a source");
+                let s = self.setup.clone();
+                self.start_load(
+                    el,
+                    gfx,
+                    s,
+                    source,
+                    #[cfg(not(target_os = "android"))]
+                    None,
+                );
             }
             UserEvent::Failed { msg, mut gfx } => {
                 if let Some(g) = &mut gfx {
@@ -430,14 +442,9 @@ impl ApplicationHandler<UserEvent> for App {
         if let (Shell::PortMenu(r, m), Some(w)) = (&mut self.shell, &self.window) {
             m.request_frames(w, gfx(&mut r.ctx).blit_options);
         }
-        let (waiting, repaint_at) = match &self.shell {
-            Shell::Setup(ui) | Shell::Error(ui) => (
-                ui.screen.model().view == View::Waiting,
-                ui.screen.repaint_at,
-            ),
-            Shell::PortMenu(_, m) => (false, m.repaint_at),
-            Shell::Loading | Shell::Running(_) => return,
-        };
+        if matches!(self.shell, Shell::Loading) {
+            return;
+        }
         // The game does not poll in the port menu: gilrs is pumped here for Select (resume) and menu navigation.
         if let Shell::PortMenu(r, menu) = &mut self.shell
             && let Some(h) = r.ctx.host_as::<crate::platform::AppHost>()
@@ -456,28 +463,36 @@ impl ApplicationHandler<UserEvent> for App {
                 transition::input();
                 self.window().request_redraw();
             }
-            let t = Instant::now() + PAD_PUMP;
-            let t = repaint_at.map_or(t, |r| r.min(t));
-            if t > Instant::now() {
+            return el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + PAD_PUMP));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let (waiting, repaint_at) = match &self.shell {
+                Shell::Setup(ui) | Shell::Error(ui) => (
+                    ui.screen.model().view == View::Waiting,
+                    ui.screen.repaint_at,
+                ),
+                _ => (false, None),
+            };
+            if let Some(t) = self.auto_at
+                && waiting
+            {
+                if t <= Instant::now() {
+                    return self.play(el);
+                }
                 return el.set_control_flow(ControlFlow::WaitUntil(t));
             }
-        }
-        if let Some(t) = self.auto_at
-            && waiting
-        {
-            if t <= Instant::now() {
-                return self.play(el);
+            match repaint_at {
+                Some(t) if t <= Instant::now() => {
+                    self.window().request_redraw();
+                    el.set_control_flow(ControlFlow::Wait);
+                }
+                Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
+                None => el.set_control_flow(ControlFlow::Wait),
             }
-            return el.set_control_flow(ControlFlow::WaitUntil(t));
         }
-        match repaint_at {
-            Some(t) if t <= Instant::now() => {
-                self.window().request_redraw();
-                el.set_control_flow(ControlFlow::Wait);
-            }
-            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
-            None => el.set_control_flow(ControlFlow::Wait),
-        }
+        #[cfg(target_os = "android")]
+        el.set_control_flow(ControlFlow::Wait);
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
@@ -550,6 +565,7 @@ impl ApplicationHandler<UserEvent> for App {
                     el.exit();
                 }
             }
+            #[cfg(not(target_os = "android"))]
             Shell::Setup(_) | Shell::Error(_) => self.ui_event(el, ev),
             Shell::Running(_) => self.game_event(el, ev),
             Shell::PortMenu(..) => self.menu_event(el, ev),
@@ -558,7 +574,12 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 impl App {
-    fn new(el: &EventLoop<UserEvent>, source: Option<Source>, s: Settings, launcher: bool) -> Self {
+    fn new(
+        el: &EventLoop<UserEvent>,
+        source: Option<Source>,
+        s: Settings,
+        #[cfg_attr(target_os = "android", allow(unused_variables))] launcher: bool,
+    ) -> Self {
         App {
             proxy: el.create_proxy(),
             shell: Shell::Loading,
@@ -574,7 +595,9 @@ impl App {
             },
             setup: s,
             source,
+            #[cfg(not(target_os = "android"))]
             launcher,
+            #[cfg(not(target_os = "android"))]
             auto_at: None,
             suspended: false,
             replay_held: false,
@@ -660,6 +683,7 @@ impl App {
     fn current_gfx(&mut self) -> Option<&mut Gfx> {
         match &mut self.shell {
             Shell::Running(r) | Shell::PortMenu(r, _) => Some(gfx(&mut r.ctx)),
+            #[cfg(not(target_os = "android"))]
             Shell::Setup(ui) | Shell::Error(ui) => Some(&mut ui.gfx),
             Shell::Loading => None,
         }
@@ -689,17 +713,17 @@ impl App {
     }
 
     // Where Setup's game files come from: the `game_dir` row (native) or the files picked in the web page.
+    #[cfg(not(target_os = "android"))]
     fn folder(&self) -> Folder {
         match &self.source {
             #[cfg(target_arch = "wasm32")]
             Some(src) => Folder::Web(src.names()),
-            #[cfg(target_os = "android")]
-            Some(src) => Folder::Bundled(src.names()),
             _ => Folder::Native,
         }
     }
 
     // A screen for `view`, editing `setup`; the box mirrors the window's fullscreen state.
+    #[cfg(not(target_os = "android"))]
     fn screen(&self, gfx: &Gfx, view: View) -> Screen {
         let mut model = crate::launcher::Model::new(&self.setup, self.folder());
         if cfg!(not(target_arch = "wasm32"))
@@ -708,12 +732,12 @@ impl App {
             model.set_fullscreen(self.display.fullscreen);
         }
         model.view = view;
-        if cfg!(not(any(target_arch = "wasm32", target_os = "android"))) {
-            model.attach_pad();
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        model.attach_pad();
         Screen::new(self.window(), gfx, model)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn ui(&self, mut gfx: Box<Gfx>, view: View) -> Box<Ui> {
         let screen = self.screen(&gfx, view);
         if self.suspended {
@@ -749,6 +773,7 @@ impl App {
         let window = self.window().clone();
         let res = match &mut self.shell {
             Shell::Running(r) | Shell::PortMenu(r, _) => gfx(&mut r.ctx).attach(window.clone()),
+            #[cfg(not(target_os = "android"))]
             Shell::Setup(ui) | Shell::Error(ui) => ui.gfx.attach(window.clone()),
             Shell::Loading => Ok(()),
         };
@@ -766,10 +791,10 @@ impl App {
         }
         self.sync_audio();
         match &self.shell {
-            Shell::PortMenu(r, _) => {
-                transition::begin("background-resume to menu".into(), ui_name(r));
+            Shell::PortMenu(..) => {
+                transition::begin("background-resume to menu".into());
             }
-            Shell::Running(r) => transition::begin("background-resume to game".into(), ui_name(r)),
+            Shell::Running(_) => transition::begin("background-resume to game".into()),
             _ => {}
         }
         self.refresh_safe(true);
@@ -825,6 +850,7 @@ impl App {
         let safe = self.read_safe();
         let g = match &mut self.shell {
             Shell::Running(r) | Shell::PortMenu(r, _) => gfx(&mut r.ctx),
+            #[cfg(not(target_os = "android"))]
             Shell::Setup(ui) | Shell::Error(ui) => &mut ui.gfx,
             Shell::Loading => return,
         };
@@ -884,6 +910,7 @@ impl App {
             self.display.fullscreen = on;
             self.window()
                 .set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+            #[cfg(not(target_os = "android"))]
             if let Shell::Setup(ui) | Shell::Error(ui) = &mut self.shell {
                 ui.screen.model_mut().set_fullscreen(on);
                 self.window().request_redraw();
@@ -902,9 +929,13 @@ impl App {
 
     fn act(&mut self, el: &ActiveEventLoop, a: &Action) {
         match a {
+            #[cfg(not(target_os = "android"))]
             Action::Play => self.play(el),
+            #[cfg(not(target_os = "android"))]
             Action::Quit => el.exit(),
+            #[cfg(not(target_os = "android"))]
             Action::Fullscreen(on) => self.set_fullscreen(*on),
+            #[cfg(not(target_os = "android"))]
             Action::Back => {
                 if let Shell::Error(mut ui) = std::mem::replace(&mut self.shell, Shell::Loading) {
                     ui.screen.model_mut().view = View::Settings;
@@ -942,6 +973,7 @@ impl App {
     }
 
     // Setup / Error events: egui input, the redraw pass and its action, Shift during the Waiting screen.
+    #[cfg(not(target_os = "android"))]
     fn ui_event(&mut self, el: &ActiveEventLoop, ev: WindowEvent) {
         let window = self.window().clone();
         let (Shell::Setup(ui) | Shell::Error(ui)) = &mut self.shell else {
@@ -986,6 +1018,7 @@ impl App {
 
     // Play: save the edited settings, apply the display settings, draw the Loading frame, drop egui (and its GPU
     // objects) and load the game on the same device exactly as without the launcher.
+    #[cfg(not(target_os = "android"))]
     fn play(&mut self, el: &ActiveEventLoop) {
         let Shell::Setup(ui) = std::mem::replace(&mut self.shell, Shell::Loading) else {
             return;
@@ -1007,7 +1040,7 @@ impl App {
                 .window()
                 .request_inner_size(winit::dpi::LogicalSize::new(640.0 * k, 480.0 * k));
         }
-        // Native: the `game_dir` row; Android with bundled assets and web: the source given at start.
+        // Native: the `game_dir` row; web: the source given at start.
         #[cfg(not(target_arch = "wasm32"))]
         let source = self.source.clone().unwrap_or_else(|| {
             crate::sources::native(s.game_dir.clone().expect("Play needs a game folder"))
@@ -1016,7 +1049,7 @@ impl App {
         let source = self.source.clone().expect("web files");
         screen.model_mut().view = View::Loading;
         self.setup = s.clone();
-        self.start_load(el, gfx, Some(screen), s, source);
+        self.start_load(el, gfx, s, source, Some(screen));
     }
 
     // Shell::Loading: one "Loading" frame (unless tool runs), then the screen and its GPU objects are dropped and the
@@ -1025,19 +1058,29 @@ impl App {
         &mut self,
         el: &ActiveEventLoop,
         mut gfx: Box<Gfx>,
-        screen: Option<Screen>,
         s: Settings,
         source: Source,
+        #[cfg(not(target_os = "android"))] screen: Option<Screen>,
     ) {
         let window = self.window().clone();
         gfx.safe = crate::platform::safearea::read(&window, s.screen_margin);
-        if let Some(mut screen) = screen
-            && !self.suspended
-        {
-            screen.redraw(&window, &mut gfx);
+        if !self.suspended {
+            #[cfg(target_os = "android")]
+            if !s.is_tool_run() {
+                draw_loading(&window, &mut gfx, &s);
+            }
+            #[cfg(not(target_os = "android"))]
+            if let Some(mut screen) = screen {
+                screen.redraw(&window, &mut gfx);
+            } else if !s.is_tool_run() {
+                draw_loading(&window, &mut gfx, &s);
+            }
         }
         self.shell = Shell::Loading;
-        self.auto_at = None;
+        #[cfg(not(target_os = "android"))]
+        {
+            self.auto_at = None;
+        }
         el.set_control_flow(ControlFlow::Wait);
         let (display, vsync) = (self.display_handle(), s.vsync);
         self.spawn(el, async move {
@@ -1055,21 +1098,22 @@ impl App {
         if !tool {
             crate::crashlog::report("start-up failure", &msg, None);
         }
-        // Android shows no egui screen: the process ends and the task returns to the Compose launcher.
-        let gfx = match gfx {
-            Some(g) if !tool && cfg!(not(target_os = "android")) => g,
-            _ => {
-                #[cfg(not(target_arch = "wasm32"))]
-                if tool {
-                    std::process::exit(1);
-                }
-                message_box(&format!("The game could not start:\n{msg}"));
-                return el.exit();
-            }
-        };
-        let mut gfx = gfx;
-        gfx.safe = self.read_safe();
-        self.shell = Shell::Error(self.ui(gfx, View::Error(msg)));
+        #[cfg(not(target_os = "android"))]
+        if let Some(mut gfx) = gfx
+            && !tool
+        {
+            gfx.safe = self.read_safe();
+            self.shell = Shell::Error(self.ui(gfx, View::Error(msg)));
+            return;
+        }
+        #[cfg(target_os = "android")]
+        drop(gfx);
+        #[cfg(not(target_arch = "wasm32"))]
+        if tool {
+            std::process::exit(1);
+        }
+        message_box(&format!("The game could not start:\n{msg}"));
+        el.exit();
     }
 
     // F1 / MENU control / pad Select / resume from the background: the port menu over the game; its pacer stops, audio is held and held
@@ -1094,20 +1138,18 @@ impl App {
             h.joystick.take_presses();
         }
         let setup = open_began.elapsed().as_micros();
-        let kept = r.slint_menu.take();
-        let mut menu =
-            crate::platform::portmenu::PortMenu::new(self.window(), &r.settings, touch, kept);
+        let mut menu = crate::platform::portmenu::PortMenu::new(&r.settings, touch);
         menu.quit_ok = r.quit.is_none() && crate::platform::quittitle::available(&r.ctx.w);
         menu.cheats = r.settings.active_cheats();
         menu.stage = crate::platform::portmenu::stage_line(&r.ctx.w);
         menu.speed = menu_speed(&r);
         menu.no_saves = no_score_saves(&mut r);
         let built = open_began.elapsed().as_micros();
-        transition::begin_menu_open(ui_name(&r));
+        transition::begin_menu_open();
         self.shell = Shell::PortMenu(r, Box::new(menu));
         self.sync_audio();
         log::info!(
-            "slintui open: input and pacer {setup} us, menu state {} us, audio {} us",
+            "port menu open: input and pacer {setup} us, menu state {} us, audio {} us",
             built - setup,
             open_began.elapsed().as_micros() - built,
         );
@@ -1128,11 +1170,10 @@ impl App {
 
     // Resume: the menu's GPU objects go, the pacer deadline restarts at now (the time in the menu is not caught up).
     fn resume_game(&mut self, el: &ActiveEventLoop) {
-        let Shell::PortMenu(mut r, mut screen) = std::mem::replace(&mut self.shell, Shell::Loading)
+        let Shell::PortMenu(mut r, screen) = std::mem::replace(&mut self.shell, Shell::Loading)
         else {
             return;
         };
-        r.slint_menu = screen.take_slint();
         screen.save();
         refresh_overlays(&mut r, screen.opened_with());
         drop(screen);
@@ -1144,7 +1185,7 @@ impl App {
             h.input.set_focus(true);
         }
         log::info!("port menu: resume");
-        transition::begin("menu-resume".into(), ui_name(&r));
+        transition::begin("menu-resume".into());
         self.shell = Shell::Running(r);
         self.sync_audio();
         el.set_control_flow(ControlFlow::Wait);
@@ -1244,7 +1285,7 @@ impl App {
                 if let WindowEvent::Resized(s) = ev {
                     gfx(&mut r.ctx).resize(s.width, s.height);
                 }
-                let redraw = screen.on_event(&window, &ev);
+                let redraw = screen.on_event(&ev);
                 if let Some(l) = screen.take_layout() {
                     self.setup.touch.layout = l.clone();
                     save_layout(r, l);
@@ -1527,16 +1568,6 @@ fn audio_state(background: bool, stopped: bool) -> AudioState {
         AudioState::Held
     } else {
         AudioState::Playing
-    }
-}
-
-fn ui_name(r: &Running) -> &'static str {
-    if r.settings.scene_ui {
-        "scene"
-    } else if r.settings.slint_ui {
-        "slint"
-    } else {
-        "egui"
     }
 }
 
@@ -2158,7 +2189,46 @@ const SAFE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 // How long a saved `launcher = off` waits for Shift after the first frame (the window must be mapped and focused for
 // the modifier state to arrive).
+#[cfg(not(target_os = "android"))]
 const AUTO_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn draw_loading(window: &Window, gfx: &mut Gfx, settings: &Settings) {
+    use th08_ui::scene::{Color, Face, Rect, Scene, Text};
+    use th08_ui::text::Measure;
+    let size = window.inner_size();
+    gfx.resize(size.width, size.height);
+    let (w, h) = gfx.surface_size();
+    let [x, y, sw, sh] = gfx.safe.rect(w, h);
+    let scale = crate::platform::ui_scale(
+        sw,
+        sh,
+        window.scale_factor() as f32,
+        cfg!(target_os = "android"),
+    );
+    let [x, y, sw, sh] = [x, y, sw, sh].map(|px| px / scale);
+    let lang = crate::i18n::resolve(settings.language);
+    let text = crate::i18n::ui(lang, "loading");
+    let face = Face::Serif;
+    let measure = gfx.scene_renderer().expect("Scene renderer").measure();
+    let width = measure.width(text, face, 24.0);
+    let size = 24.0 * (sw * 0.9 / width).min(1.0);
+    let line = measure.line(face, size);
+    let mut scene = Scene::new(scale);
+    scene.rect(
+        Rect::new(0.0, 0.0, w as f32 / scale, h as f32 / scale),
+        Color::rgb(14, 8, 9),
+    );
+    scene.text(Text {
+        x: x + (sw - measure.width(text, face, size)) * 0.5,
+        baseline: y + (sh - line.height) * 0.5 + line.ascent,
+        text: text.into(),
+        face,
+        size,
+        color: Color::rgb(196, 188, 203),
+        ring: None,
+    });
+    gfx.present_scene(&scene);
+}
 
 // Start-up error without a window to draw in.
 fn message_box(msg: &str) {
@@ -2230,12 +2300,14 @@ fn surface_fix(made_at: u32, now: u32, suspended: bool) -> SurfaceFix {
 }
 
 // Game window that loads at once with these final settings (owned by the game, not installed globally).
+#[cfg(not(target_os = "android"))]
 pub fn run(source: Source, s: Settings) {
     run_app(Some(source), s, false);
 }
 
 // Game window that shows the launcher screen first. Native: `source` None (the folder comes from the screen); web:
 // the files picked in the page.
+#[cfg(not(target_os = "android"))]
 pub fn run_launcher(source: Option<Source>, s: Settings) {
     run_app(source, s, true);
 }
@@ -2269,6 +2341,7 @@ pub fn run_android(
     run_on(el, Some(source), s, false);
 }
 
+#[cfg(not(target_os = "android"))]
 fn run_app(source: Option<Source>, s: Settings, launcher: bool) {
     let el = EventLoop::<UserEvent>::with_user_event()
         .build()
@@ -2413,7 +2486,6 @@ mod tests {
             stats: None,
             volume: None,
             quit: None,
-            slint_menu: None,
         })
     }
 
@@ -2458,7 +2530,6 @@ mod tests {
             stats: None,
             volume: None,
             quit: None,
-            slint_menu: None,
         };
         for _ in 0..300 {
             r.ctx.calc();
@@ -2534,7 +2605,6 @@ mod tests {
             stats: None,
             volume: None,
             quit: None,
-            slint_menu: None,
         };
         (r, saves)
     }
@@ -2642,45 +2712,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&saves);
     }
 
-    #[cfg(feature = "ui-check")]
-    #[test]
-    fn slint_card_retry_and_quit() {
-        card_retry_and_quit(false);
-    }
-
-    #[cfg(feature = "ui-check")]
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn scene_card_retry_and_quit() {
-        card_retry_and_quit(true);
-    }
-
-    #[cfg(feature = "ui-check")]
-    fn card_retry_and_quit(scene: bool) {
         use crate::menu_model::{Effect, Item};
         use crate::platform::portmenu::{Shot, scene_check};
-        use crate::slintui::check::CardHarness;
         use th08_core::types::SceneId;
-        use th08_render::gfx::{Gfx, SafeArea};
+        use th08_render::gfx::SafeArea;
         let Some(dir) = th08_testkit::need(crate::settings::test_game_dir(), th08_testkit::NO_DATA)
         else {
             return;
         };
-        let gfx = if scene {
-            None
-        } else {
-            let Ok(gfx) = pollster::block_on(Gfx::headless()) else {
-                eprintln!("no GPU adapter: skipped");
-                return;
-            };
-            Some(gfx)
-        };
         for (item, want) in [(Item::Retry, Effect::Retry), (Item::Quit, Effect::Quit)] {
-            let ui = if scene { "scene_ui" } else { "slint_ui" };
-            let (mut r, saves) = stage_one(dir.clone(), &format!("{ui}_{item:?}"));
-            r.settings
-                .set_from(crate::settings::Origin::Cli, ui, "on")
-                .unwrap();
-            assert_eq!(ui_name(&r), if scene { "scene" } else { "slint" });
+            let (mut r, saves) = stage_one(dir.clone(), &format!("scene_{item:?}"));
             let step = |r: &mut Running| {
                 assert!(logic_frames(r, 1, false, false).is_none());
                 r.ctx.draw();
@@ -2698,20 +2742,10 @@ mod tests {
             };
             let size = (2400, 1080);
             let safe = SafeArea::default();
-            let done = if let Some(gfx) = &gfx {
-                let mut h = CardHarness::new(gfx, &r.settings, size, safe, &shot).unwrap();
-                let label = format!("{item:?}");
-                let at = h.rig.item_names().iter().position(|n| *n == label).unwrap();
-                h.tap(h.target(&format!("item|{at}")));
-                assert!(h.rig.asking());
-                h.tap(h.target("answer|act"));
-                h.take_done()
-            } else {
-                let mut rig = scene_check::Rig::new(&r.settings, size, safe, &shot);
-                assert!(rig.tap_item(item).is_empty());
-                assert!(rig.asking());
-                rig.tap_answer(true)
-            };
+            let mut rig = scene_check::Rig::new(&r.settings, size, safe, &shot);
+            assert!(rig.tap_item(item).is_empty());
+            assert!(rig.asking());
+            let done = rig.tap_answer(true);
             assert_eq!(done, [want]);
             let action = done[0].action().unwrap();
             let started = r.ctx.w.game.stages_started;

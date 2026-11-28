@@ -1,4 +1,4 @@
-//! Renders the in-game port menu over a headless game frame to a PNG (TH08_DIR: the game folder).
+//! Renders the Scene port menu over a headless game frame to a PNG (TH08_DIR: the game folder).
 
 use th08::platform::portmenu::{Nav, Shot, ShotAsk, picture_safe, render_image};
 

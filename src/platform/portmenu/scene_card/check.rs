@@ -1,6 +1,6 @@
 //! Scene test harness for layout, input and rendering.
 
-use super::super::{Effect, Input, Shot, ShotAsk, layout as window_layout, shot_texture};
+use super::super::{Effect, Input, Page, Shot, ShotAsk, layout as window_layout, shot_texture};
 use super::*;
 use crate::settings::Settings;
 use crate::settings_store::SettingsStore;
@@ -59,7 +59,18 @@ impl Rig {
             });
         }
         for &nav in &shot.navs {
+            if rig.model.page() == Page::Settings {
+                rig.model
+                    .apply(Input::Geometry(rig.settings_layout().geometry));
+            }
             rig.model.apply(Input::Nav(nav));
+        }
+        if rig.model.page() == Page::Settings {
+            rig.model
+                .apply(Input::Geometry(rig.settings_layout().geometry));
+            rig.model.apply(Input::Settle);
+        } else if let Some(geometry) = rig.card_layout().geometry().cloned() {
+            rig.model.apply(Input::Geometry(geometry));
         }
         rig
     }
@@ -78,20 +89,43 @@ impl Rig {
         }
     }
 
-    pub fn scene(&self) -> Scene {
-        let metrics = Metrics {
+    fn metrics(&self) -> Metrics<'_> {
+        Metrics {
             lay: self.lay,
             size: self.size,
             safe: self.safe,
             state: self.state(),
             pressed: self.pointer.pressed(),
-        };
-        if self.model.page() == super::super::Page::Settings {
+        }
+    }
+
+    fn card_layout(&self) -> CardLayout {
+        CardLayout::new(&self.model, &self.metrics(), &self.shaper)
+    }
+
+    pub fn scene(&self) -> Scene {
+        let metrics = self.metrics();
+        if self.model.page() == Page::Settings {
             self.settings_layout()
                 .scene(&self.model, &metrics, &self.shaper)
         } else {
-            layout(&self.model, &metrics, &self.shaper)
+            self.card_layout()
+                .scene(&self.model, &metrics, &self.shaper)
         }
+    }
+
+    #[cfg(test)]
+    fn card_frame(&mut self, dt: f32) -> Scene {
+        let card = self.card_layout();
+        if self.model.ask().is_none() {
+            self.model.apply(Input::Geometry(
+                card.geometry().cloned().unwrap_or_default(),
+            ));
+            self.model.apply(Input::Frame { dt });
+            self.model.apply(Input::Settle);
+        }
+        self.model.set_moved(false);
+        card.scene(&self.model, &self.metrics(), &self.shaper)
     }
 
     #[cfg(test)]
@@ -138,7 +172,56 @@ impl Rig {
         self.event(&touch(TouchPhase::Ended, at), &scene)
     }
 
-    pub fn issues(&self, scene: &Scene) -> Vec<Issue> {
+    fn check_text(&self, scene: &Scene, safe: Rect, note: &mut impl FnMut(Kind, String, Rect)) {
+        let list = pointer::list_region(scene);
+        let mut text_bounds = Vec::new();
+        let mut clips = vec![safe];
+        for cmd in &scene.cmds {
+            match cmd {
+                Cmd::PushClip(clip) => clips.push(*clip),
+                Cmd::PopClip => {
+                    clips.pop();
+                }
+                _ => {}
+            }
+            if let Cmd::Text(t) = cmd {
+                if t.text.is_empty() {
+                    continue;
+                }
+                let line = self.shaper.line(t.face, t.size);
+                let mut rect = Rect::new(
+                    t.x,
+                    t.baseline - line.ascent,
+                    self.shaper.width(&t.text, t.face, t.size),
+                    line.height,
+                );
+                if t.color.0[3] < 255
+                    && let Some(list) = list
+                    && clips[1..]
+                        .iter()
+                        .any(|clip| clip.y == list.rect.y && clip.h == list.rect.h)
+                {
+                    let bottom = (rect.y + rect.h).min(list.rect.y + list.rect.h);
+                    rect.y = rect.y.max(list.rect.y);
+                    rect.h = bottom - rect.y;
+                    if rect.h <= 0.0 {
+                        continue;
+                    }
+                }
+                if clips.iter().any(|&clip| !inside(rect, clip)) {
+                    note(Kind::Clipped, t.text.clone(), rect);
+                }
+                for (other, text) in &text_bounds {
+                    if overlap(rect, *other) {
+                        note(Kind::Overlap, format!("{} / {text}", t.text), rect);
+                    }
+                }
+                text_bounds.push((rect, &t.text));
+            }
+        }
+    }
+
+    pub fn issues(&self, scene: &Scene) -> Vec<Issue<Rect>> {
         let metrics = Metrics {
             lay: self.lay,
             size: self.size,
@@ -148,7 +231,15 @@ impl Rig {
         };
         let g = Geometry::new(&metrics);
         let column = self.lay.shape == Shape::Column;
-        let safe = if column {
+        let settings = self.model.page() == Page::Settings;
+        let compact = !settings && scene.cmds.iter().any(|cmd| matches!(cmd, Cmd::PushClip(_)));
+        let safe = if settings || compact {
+            let [x, y, w, h] = self
+                .safe
+                .rect(self.size.0, self.size.1)
+                .map(|v| v / scene.scale);
+            Rect::new(x, y, w, h)
+        } else if column {
             Rect::new(g.field.x, g.field.y, g.field.w, g.bottom - g.field.y)
         } else {
             Rect::new(
@@ -160,39 +251,9 @@ impl Rig {
         };
         let mut issues = Vec::new();
         let mut note = |kind, what, rect: Rect| {
-            issues.push(Issue {
-                kind,
-                what,
-                rect: egui::Rect::from_min_size(
-                    egui::pos2(rect.x, rect.y),
-                    egui::vec2(rect.w, rect.h),
-                ),
-            });
+            issues.push(Issue { kind, what, rect });
         };
-        let mut text_bounds = Vec::new();
-        for cmd in &scene.cmds {
-            if let Cmd::Text(t) = cmd {
-                if t.text.is_empty() {
-                    continue;
-                }
-                let line = self.shaper.line(t.face, t.size);
-                let rect = Rect::new(
-                    t.x,
-                    t.baseline - line.ascent,
-                    self.shaper.width(&t.text, t.face, t.size),
-                    line.height,
-                );
-                if !inside(rect, safe) {
-                    note(Kind::Clipped, t.text.clone(), rect);
-                }
-                for (other, text) in &text_bounds {
-                    if overlap(rect, *other) {
-                        note(Kind::Overlap, format!("{} / {text}", t.text), rect);
-                    }
-                }
-                text_bounds.push((rect, &t.text));
-            }
-        }
+        self.check_text(scene, safe, &mut note);
         let min = if self.lay.touch {
             48.0 * self.lay.density / scene.scale
         } else {
@@ -200,13 +261,28 @@ impl Rig {
         };
         for hit in &scene.hits {
             let r = hit.rect;
+            if matches!(
+                hit.tag,
+                CARD_LIST | settings::LIST | settings::PAGE_UP | settings::PAGE_DOWN
+            ) {
+                if !inside(r, safe) {
+                    note(
+                        Kind::Unreachable,
+                        format!("hit {:#x} outside bounds", hit.tag),
+                        r,
+                    );
+                }
+                continue;
+            }
+            let navigation =
+                settings && (settings::tab_index(hit.tag).is_some() || hit.tag == settings::BACK);
             let reachable = [0.02, 0.5, 0.98]
                 .into_iter()
                 .any(|x| scene.hit_at(r.x + x * r.w, r.y + 0.5 * r.h) == Some(*hit));
             if !inside(r, safe)
                 || r.h + 0.02 < min
                 || !reachable
-                || target(hit.tag, &self.model).is_none()
+                || (!navigation && target(hit.tag, &self.model).is_none())
             {
                 note(
                     Kind::Unreachable,
@@ -215,7 +291,7 @@ impl Rig {
                 );
             }
             if !matches!(hit.tag, KEEP | ACCEPT)
-                && !matches!(hit.tag & 255, ROW | TRACK_TAG)
+                && (navigation || !matches!(hit.tag & 255, ROW | TRACK_TAG))
                 && hit.rect.w + 0.02 < min
             {
                 note(
@@ -225,8 +301,12 @@ impl Rig {
                 );
             }
         }
-        let expected: Vec<_> = if self.asking() {
+        let expected: Vec<_> = if settings {
+            vec![settings::LIST, settings::BACK]
+        } else if self.asking() {
             vec![KEEP, ACCEPT]
+        } else if compact {
+            vec![CARD_LIST]
         } else {
             self.model
                 .items()
@@ -308,6 +388,17 @@ pub fn image(gfx: &mut Gfx, frame: &image::RgbaImage, scene: &Scene) -> image::R
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     gfx.draw_scene(scene, &view, frame.dimensions(), &mut enc);
     gfx.read_texture(enc, &tex)
+}
+
+pub fn render_image(
+    gfx: &mut Gfx,
+    s: &Settings,
+    frame: &image::RgbaImage,
+    safe: SafeArea,
+    shot: &Shot,
+) -> image::RgbaImage {
+    let rig = Rig::new(s, frame.dimensions(), safe, shot);
+    image(gfx, frame, &rig.scene())
 }
 
 #[cfg(test)]

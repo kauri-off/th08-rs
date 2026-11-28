@@ -43,7 +43,7 @@ end is `web/` (wasm-bindgen).
    while drawing, then its emit (`th08-core/src/emit/`) reads a read-only `View` of the `World` and records
    `DrawCmd`s / `ResCmd`s into the `Recorder`.
 4. At Present the `Renderer` (`Gfx`) executes the recorded list. Port-only layers (touch overlay, hitboxes, port
-   menu, replay transport HUD; `src/platform/`) are egui passes drawn after the game frame, outside the core.
+   menu, replay transport HUD; `src/platform/`) use Scene and draw after the game frame, outside the core.
 
 `World` holds all deterministic state and is `Clone`: going to the background and the Android destroy path write
 `score.dat` from a clone, and `worldclone.rs` tests that a clone continues like the original.
@@ -60,7 +60,7 @@ end is `web/` (wasm-bindgen).
   the held game only through `app::apply_live` (or where the app reads `Running.settings`).
 - **Renderer and port overlays**: the core owns the renderer as `Ctx.renderer: Box<dyn Renderer>` (handed in
   through `Io`); the app gets its `Gfx` back by a downcast (`gfx(&mut ctx)` in `src/app.rs`) to set blit options
-  and render scale and to install the port's egui layers in `Gfx.hud` / `Gfx.overlay`, which draw on the window
+  and render scale and to install the port's Scene layers in `Gfx.hud` / `Gfx.overlay`, which draw on the window
   after the blit, never into the frame.
 - **Saves**: `score.dat`, `th08.cfg` and replays go through `Host`; `src/saves.rs` zips and restores them.
 - **Translations** (`src/packs.rs`, `th08-render/src/textdb.rs`, `th08-thcrap`): a pack replaces presentation text,

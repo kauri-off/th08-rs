@@ -7,12 +7,11 @@ use th08::platform::portmenu::{Nav, Shot, ShotAsk};
 use th08::uicheck::{Issue, Kind};
 use th08_render::gfx::SafeArea;
 
-const USAGE: &str = "usage: uishots [OUT_DIR] [--only=launcher|portmenu|slint|scene] [--lang=en,ja,ru] [--size=SUBSTR] [--all]
+const USAGE: &str = "usage: uishots [OUT_DIR] [--only=launcher|portmenu] [--lang=en,ja,ru] [--size=SUBSTR] [--all]
 Renders every launcher view and port-menu page × window size × OS scale × language over a fixture (temp config /
 save dir with stats and replays, nested game folder) and runs the layout check; exit 1 when it finds issues.
-Without OUT_DIR only the check runs (Scene, egui and the launcher need no GPU); with it: PNGs, index.html and sheet_*.png contact sheets.
+Without OUT_DIR the layout check runs on the CPU; with it: PNGs, index.html and sheet_*.png contact sheets.
 --size keeps sizes whose name contains SUBSTR (phone, 1674x738, @2x); --all prints every issue.
---bench prints the CPU time of a settings frame, egui and Slint, per size (headless GPU, finishes each frame).
 --fixture=DIR only copies the fixture's save dir (score.dat, stats.jsonl, replay/) to DIR (for the Android check).";
 
 #[derive(Default)]
@@ -22,7 +21,6 @@ struct Args {
     lang: Vec<String>,
     size: Option<String>,
     all: bool,
-    bench: bool,
     fixture: Option<PathBuf>,
 }
 
@@ -30,8 +28,8 @@ impl Args {
     fn parse() -> Self {
         let mut a = Args::default();
         for x in std::env::args().skip(1) {
-            if let Some(v) = x.strip_prefix("--only=") {
-                a.only = Some(v.into());
+            if let Some(v @ ("launcher" | "portmenu" | "scene")) = x.strip_prefix("--only=") {
+                a.only = Some(if v == "scene" { "portmenu" } else { v }.into());
             } else if let Some(v) = x.strip_prefix("--lang=") {
                 a.lang = v.split(',').map(String::from).collect();
             } else if let Some(v) = x.strip_prefix("--size=") {
@@ -41,8 +39,6 @@ impl Args {
                 std::process::exit(0);
             } else if let Some(v) = x.strip_prefix("--fixture=") {
                 a.fixture = Some(v.into());
-            } else if x == "--bench" {
-                a.bench = true;
             } else if x == "--all" {
                 a.all = true;
             } else if x.starts_with('-') || a.out.is_some() {
@@ -228,8 +224,6 @@ fn stats(save: &Path) -> anyhow::Result<()> {
 enum Page {
     Launcher(&'static str),
     Menu(&'static str, Shot),
-    Slint(&'static str, Shot),
-    Scene(&'static str, Shot),
 }
 
 impl Page {
@@ -237,8 +231,6 @@ impl Page {
         match self {
             Page::Launcher(n) => format!("launcher_{n}"),
             Page::Menu(n, _) => format!("portmenu_{n}"),
-            Page::Slint(n, _) => format!("slint_{n}"),
-            Page::Scene(n, _) => format!("scene_{n}"),
         }
     }
 }
@@ -255,71 +247,7 @@ const LAUNCHER: [&str; 9] = [
     "keys_focus",
 ];
 
-fn menu_pages(fx: &Fixture, phone: bool) -> Vec<Page> {
-    let base = Shot {
-        quit: true,
-        touch: phone,
-        density: 1.0,
-        ..Shot::default()
-    };
-    let mut v = vec![
-        Page::Menu("card", base.clone()),
-        Page::Menu(
-            "ask_retry",
-            Shot {
-                ask: Some(ShotAsk::Retry),
-                ..base.clone()
-            },
-        ),
-        Page::Menu(
-            "ask_quit",
-            Shot {
-                ask: Some(ShotAsk::Quit),
-                ..base.clone()
-            },
-        ),
-        Page::Menu(
-            "pointer_left",
-            Shot {
-                pointer_left: true,
-                ..base.clone()
-            },
-        ),
-    ];
-    let n = th08::platform::portmenu::settings_tabs(&fx.settings("en"), phone);
-    for t in 0..n {
-        let top: &'static str = Box::leak(format!("settings{t}").into_boxed_str());
-        let end: &'static str = Box::leak(format!("settings{t}_end").into_boxed_str());
-        v.push(Page::Menu(
-            top,
-            Shot {
-                settings: Some(t),
-                ..base.clone()
-            },
-        ));
-        v.push(Page::Menu(
-            end,
-            Shot {
-                settings: Some(t),
-                navs: vec![Nav::Down; 60],
-                ..base.clone()
-            },
-        ));
-    }
-    v
-}
-
-fn slint_pages(fx: &Fixture, phone: bool) -> Vec<Page> {
-    menu_pages(fx, phone)
-        .into_iter()
-        .filter_map(|p| match p {
-            Page::Menu(n, shot) if n != "pointer_left" => Some(Page::Slint(n, shot)),
-            _ => None,
-        })
-        .collect()
-}
-
-fn scene_pages(size: &Size) -> Vec<Page> {
+fn menu_pages(s: &th08::settings::Settings, size: &Size) -> Vec<Page> {
     let card = Shot {
         quit: true,
         touch: size.phone,
@@ -331,23 +259,23 @@ fn scene_pages(size: &Size) -> Vec<Page> {
         }),
         ..Shot::default()
     };
-    vec![
-        Page::Scene("card", card.clone()),
-        Page::Scene(
+    let mut pages = vec![
+        Page::Menu("card", card.clone()),
+        Page::Menu(
             "ask_retry",
             Shot {
                 ask: Some(ShotAsk::Retry),
                 ..card.clone()
             },
         ),
-        Page::Scene(
+        Page::Menu(
             "ask_quit",
             Shot {
                 ask: Some(ShotAsk::Quit),
                 ..card.clone()
             },
         ),
-        Page::Scene(
+        Page::Menu(
             "busy",
             Shot {
                 speed: Some((3, 4)),
@@ -357,14 +285,29 @@ fn scene_pages(size: &Size) -> Vec<Page> {
                 ..card.clone()
             },
         ),
-        Page::Scene(
+        Page::Menu(
             "no_run_actions",
             Shot {
                 quit: false,
-                ..card
+                ..card.clone()
             },
         ),
-    ]
+    ];
+    let tabs = th08::settings_store::SettingsStore::port_menu(s, size.phone).live_tabs();
+    for (tab, group) in tabs.into_iter().enumerate() {
+        for (suffix, navs) in [("", Vec::new()), ("_end", vec![Nav::Down; 60])] {
+            let name = Box::leak(format!("settings_{}{suffix}", group.id()).into_boxed_str());
+            pages.push(Page::Menu(
+                name,
+                Shot {
+                    settings: Some(tab),
+                    navs,
+                    ..card.clone()
+                },
+            ));
+        }
+    }
+    pages
 }
 
 fn launcher_model(
@@ -540,10 +483,9 @@ struct Frame {
     file: String,
     lang: &'static str,
     surface: &'static str,
-    issues: Vec<Issue>,
+    issues: Vec<(Kind, String)>,
 }
 
-#[expect(clippy::too_many_lines, reason = "the matrix loop")]
 fn main() -> anyhow::Result<()> {
     env_logger::init();
     let args = Args::parse();
@@ -551,9 +493,6 @@ fn main() -> anyhow::Result<()> {
     if let Some(dir) = &args.fixture {
         copy_dir(&fx.save, dir)?;
         return Ok(());
-    }
-    if args.bench {
-        return bench(&fx);
     }
     let langs: Vec<&'static str> = ["en", "ja", "ru"]
         .into_iter()
@@ -570,13 +509,13 @@ fn main() -> anyhow::Result<()> {
     if let Some(o) = &args.out {
         std::fs::create_dir_all(o)?;
     }
-    let wants_slint = args.only.as_deref().is_none_or(|o| o == "slint");
-    let mut headless = (args.out.is_some() || wants_slint)
-        .then(|| pollster::block_on(th08_render::gfx::Gfx::headless()));
-    if let Some(Err(e)) = &headless {
-        anyhow::ensure!(args.out.is_none(), "no GPU for offscreen renders: {e}");
-        eprintln!("uishots: no GPU, the Slint pages are not checked: {e}");
-    }
+    anyhow::ensure!(!langs.is_empty(), "no matching languages");
+    anyhow::ensure!(!sizes.is_empty(), "no matching sizes");
+    let mut headless = args
+        .out
+        .as_ref()
+        .map(|_| pollster::block_on(th08_render::gfx::Gfx::headless()))
+        .transpose()?;
     let stage = args
         .out
         .as_ref()
@@ -595,23 +534,16 @@ fn main() -> anyhow::Result<()> {
     let mut frames = Vec::new();
     for &lang in &langs {
         for sz in &sizes {
+            let s = fx.settings(lang);
             let mut pages: Vec<Page> = Vec::new();
             if matches!(args.only.as_deref(), None | Some("launcher")) {
                 pages.extend(LAUNCHER.iter().map(|v| Page::Launcher(v)));
             }
             if matches!(args.only.as_deref(), None | Some("portmenu")) {
-                pages.extend(menu_pages(&fx, sz.phone));
-            }
-            if wants_slint && headless.as_ref().is_some_and(Result::is_ok) {
-                pages.extend(slint_pages(&fx, sz.phone));
-            }
-            if matches!(args.only.as_deref(), None | Some("scene")) {
-                pages.extend(scene_pages(sz));
+                pages.extend(menu_pages(&s, sz));
             }
             for page in pages {
                 let file = format!("{}_{}_{lang}.png", page.name(), sz.name);
-                let s = fx.settings(lang);
-                let gfx = headless.as_ref().and_then(|r| r.as_ref().ok());
                 let (issues, surface) = match &page {
                     Page::Launcher(view) => {
                         let o = |probe| ShotOpts {
@@ -629,90 +561,23 @@ fn main() -> anyhow::Result<()> {
                                 &o(Probe::None),
                             ));
                         }
-                        if let (Some(g), Some(dir)) = (gfx, &args.out) {
+                        if let (Some(g), Some(dir)) = (headless.as_ref(), &args.out) {
                             let (m, probe) = launcher_model(&fx, lang, view, title.as_ref());
                             th08::launcher::render_image(g, m, sz.px, sz.safe, &o(probe))
                                 .save(dir.join(&file))?;
                         }
-                        (issues, "launcher")
+                        (summarize(issues), "launcher")
                     }
                     Page::Menu(_, shot) => {
-                        let shot = Shot {
-                            density: sz.density,
-                            ..shot.clone()
-                        };
-                        let mut issues =
-                            th08::platform::portmenu::check_frame(&s, sz.px, sz.safe, &shot);
-                        if shot.settings.is_some() && shot.navs.is_empty() {
-                            issues.extend(th08::platform::portmenu::check_reach(
-                                &s, sz.px, sz.safe, &shot,
-                            ));
-                        }
-                        if let (Some(g), Some(dir)) = (gfx, &args.out) {
-                            th08::platform::portmenu::render_image(
-                                g,
-                                &s,
-                                &backdrop(stage.as_ref(), sz, &shot),
-                                sz.safe,
-                                &shot,
-                            )
-                            .save(dir.join(&file))?;
-                        }
-                        (issues, "portmenu")
-                    }
-                    Page::Scene(_, shot) => {
                         use th08::platform::portmenu::scene_check::{Rig, image};
                         let rig = Rig::new(&s, sz.px, sz.safe, shot);
                         let scene = rig.scene();
                         let issues = rig.issues(&scene);
-                        if let (Some(Ok(g)), Some(dir)) = (&mut headless, &args.out) {
+                        if let (Some(g), Some(dir)) = (&mut headless, &args.out) {
                             image(g, &backdrop(stage.as_ref(), sz, shot), &scene)
                                 .save(dir.join(&file))?;
                         }
-                        (issues, "scene")
-                    }
-                    Page::Slint(_, shot) => {
-                        let shot = Shot {
-                            density: sz.density,
-                            ..shot.clone()
-                        };
-                        let g = gfx.expect("slint pages only with a GPU");
-                        if shot.settings.is_none() {
-                            let shot = Shot {
-                                stage: Some(th08::platform::portmenu::StageLine {
-                                    stage: "1",
-                                    rank: 1,
-                                    shot: 0,
-                                }),
-                                no_saves: true,
-                                status: Some("Screenshot saved".into()),
-                                ..shot.clone()
-                            };
-                            let mut h = th08::slintui::check::CardHarness::new(
-                                g, &s, sz.px, sz.safe, &shot,
-                            )?;
-                            let issues = h.issues();
-                            if let Some(dir) = &args.out {
-                                h.image(&backdrop(stage.as_ref(), sz, &shot))
-                                    .save(dir.join(&file))?;
-                            }
-                            frames.push(Frame {
-                                file,
-                                lang,
-                                surface: "slint",
-                                issues,
-                            });
-                            continue;
-                        }
-                        let issues =
-                            th08::slintui::check::check_page(g, &s, sz.px, sz.safe, &shot)?;
-                        if let Some(dir) = &args.out {
-                            let mut h =
-                                th08::slintui::check::Harness::new(g, &s, sz.px, sz.safe, &shot)?;
-                            h.image(&backdrop(stage.as_ref(), sz, &shot))
-                                .save(dir.join(&file))?;
-                        }
-                        (issues, "slint")
+                        (summarize(issues), "portmenu")
                     }
                 };
                 frames.push(Frame {
@@ -726,10 +591,10 @@ fn main() -> anyhow::Result<()> {
     }
     let mut total = std::collections::BTreeMap::new();
     for f in &frames {
-        for (i, is) in f.issues.iter().enumerate() {
-            *total.entry(is.kind).or_insert(0usize) += 1;
+        for (i, (kind, what)) in f.issues.iter().enumerate() {
+            *total.entry(*kind).or_insert(0usize) += 1;
             if args.all || i < 3 {
-                println!("{}: {}: {}", f.file, is.kind.name(), is.what);
+                println!("{}: {}: {what}", f.file, kind.name());
             }
         }
     }
@@ -747,30 +612,15 @@ fn main() -> anyhow::Result<()> {
         index(dir, &frames)?;
         sheets(dir, &frames)?;
     }
-    std::process::exit(i32::from(bad > 0));
+    anyhow::ensure!(bad == 0, "{bad} UI frames with layout issues");
+    Ok(())
 }
 
-fn bench(fx: &Fixture) -> anyhow::Result<()> {
-    let g = pollster::block_on(th08_render::gfx::Gfx::headless())?;
-    let s = fx.settings("en");
-    for sz in sizes() {
-        if !["1920x1080@1x", "2560x1440@2x", "phone2400x1080"].contains(&sz.name) {
-            continue;
-        }
-        let shot = Shot {
-            settings: Some(0),
-            touch: sz.phone,
-            density: sz.density,
-            ..Shot::default()
-        };
-        let (em, ep) = th08::platform::portmenu::bench_egui(&g, &s, sz.px, sz.safe, &shot);
-        let (sm, sp) = th08::slintui::check::bench_page(&g, &s, sz.px, sz.safe, &shot)?;
-        println!(
-            "{}: egui median {em:.2} p99 {ep:.2} ms; slint median {sm:.2} p99 {sp:.2} ms",
-            sz.name
-        );
-    }
-    Ok(())
+fn summarize<R>(issues: Vec<Issue<R>>) -> Vec<(Kind, String)> {
+    issues
+        .into_iter()
+        .map(|issue| (issue.kind, issue.what))
+        .collect()
 }
 
 fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
@@ -805,8 +655,8 @@ fn index(dir: &Path, frames: &[Frame]) -> anyhow::Result<()> {
             "<figure{class}><a href=\"{0}\"><img loading=lazy src=\"{0}\"></a><figcaption>{0}<ul>",
             f.file
         );
-        for i in &f.issues {
-            let _ = write!(h, "<li>{}: {}</li>", i.kind.name(), html(&i.what));
+        for (kind, what) in &f.issues {
+            let _ = write!(h, "<li>{}: {}</li>", kind.name(), html(what));
         }
         h.push_str("</ul></figcaption></figure>\n");
     }
@@ -822,7 +672,7 @@ fn html(s: &str) -> String {
 fn sheets(dir: &Path, frames: &[Frame]) -> anyhow::Result<()> {
     const TW: u32 = 320;
     const COLS: u32 = 8;
-    for surface in ["launcher", "portmenu", "slint", "scene"] {
+    for surface in ["launcher", "portmenu"] {
         for lang in ["en", "ja", "ru"] {
             let set: Vec<&Frame> = frames
                 .iter()

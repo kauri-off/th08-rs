@@ -4,12 +4,13 @@ use super::{
     Ask, Ctl, Hit, Item, Layout, MenuModel, MenuState, Modality, Shape, Words, card_help,
     hint_items, item_ctl, sentence,
 };
+use crate::menu_model::ListGeometry;
 use std::ops::Range;
 use th08_render::gfx::SafeArea;
 use th08_ui::scene::{Arrow, Color, Dir, Face, Rect, Ring, Round, Scene, Text};
 use th08_ui::text::{Measure, wrap_lines};
 
-#[cfg(all(feature = "ui-check", not(target_arch = "wasm32")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub mod check;
 pub(super) mod pointer;
 pub(super) mod settings;
@@ -37,6 +38,7 @@ const LESS: u32 = 1;
 const MORE: u32 = 2;
 const TRACK_TAG: u32 = 3;
 const PICK: u32 = 4;
+const CARD_LIST: u32 = 0x30400;
 const KEEP: u32 = u32::MAX - 1;
 const ACCEPT: u32 = u32::MAX;
 
@@ -56,6 +58,28 @@ fn target(tag: u32, model: &MenuModel) -> Option<Hit> {
             .into_iter()
             .find(|i| *i as u32 == tag >> 8)
             .map(Hit::Item),
+    }
+}
+
+#[cfg(all(target_os = "android", debug_assertions))]
+pub(super) fn trace_targets(menu: &MenuModel, scene: &Scene) {
+    use crate::menu_model::{Page, Target};
+    for hit in &scene.hits {
+        let name = match (menu.page(), hit.tag) {
+            (Page::Settings, settings::BACK) => "back",
+            (Page::Settings, code) if matches!(settings::tab_index(code), Some(Target::Tab(tab)) if tab != menu.tab()) => {
+                "tab"
+            }
+            (Page::Card, KEEP) => "keep",
+            (Page::Card, code) if code == tag(Item::Resume, ROW) => "resume",
+            (Page::Card, code) if code == tag(Item::Settings, ROW) => "settings",
+            (Page::Card, code) if code == tag(Item::Retry, ROW) => "retry",
+            _ => continue,
+        };
+        let r = hit.rect;
+        let x = ((r.x + r.w * 0.5) * scene.scale).round();
+        let y = ((r.y + r.h * 0.5) * scene.scale).round();
+        log::info!("scene target: {name} {x} {y}");
     }
 }
 
@@ -471,7 +495,20 @@ struct Card<'a, 'b> {
     shape: Shape,
 }
 
-impl Card<'_, '_> {
+impl<'a, 'b> Card<'a, 'b> {
+    fn new(model: &'a MenuModel, metrics: &'a Metrics<'b>, measure: &'a dyn Measure) -> Self {
+        Self {
+            model,
+            metrics,
+            measure,
+            ty: Typography::new(&metrics.lay),
+            words: Words {
+                lang: model.store.lang(),
+            },
+            shape: metrics.lay.shape,
+        }
+    }
+
     #[expect(clippy::too_many_arguments, reason = "independent marker states")]
     fn marker(
         &self,
@@ -835,24 +872,99 @@ impl Card<'_, '_> {
         n.draw(s, strip.x, ny, NOTE, 1.0, false);
         y += heads;
         for (yes, text, h, tag) in [(false, keep, kh, KEEP), (true, act, ah, ACCEPT)] {
-            let keyed = self.model.bar() && self.model.yes() == yes;
-            let lit = self.model.hovered() == Some(Hit::Yes(yes));
-            let safe = !yes && self.model.modality() == Modality::Touch;
-            let r = strip.band_at(y, h);
-            self.marker(s, r, keyed, false, lit || safe, self.pressed(tag), 1.0);
-            s.hit(r, tag);
+            let tint = self.answer(s, strip.band_at(y, h), yes, tag);
             let ty = y + (h - text.height()) / 2.0;
-            text.draw(
-                s,
-                strip.x,
-                ty,
-                if keyed || lit || !yes { HI } else { DANGER },
-                1.0,
-                true,
-            );
+            text.draw(s, strip.x, ty, tint, 1.0, true);
             y += h;
         }
         (start, y)
+    }
+
+    fn compact_confirm(&self, safe: Rect, ask: Ask) -> Scene {
+        let (question, note, action) = match ask {
+            Ask::Retry => ("retry_ask", "retry_note", "retry_do"),
+            Ask::Quit => ("quit_ask", "quit_note", "quit_do"),
+        };
+        let mut scene = Scene::new(self.metrics.lay.ppp);
+        scene.clipped(safe, |s| {
+            s.rect(safe, PANEL);
+            let tap = self.ty.tap;
+            let line = self.measure.line(Face::Serif, self.ty.row).height;
+            let pad = 12.0f32.min(safe.w * 0.05);
+            let heading_w = safe.w - 2.0 * pad;
+            let q = Lines::new(
+                self.measure,
+                self.words.ui(question),
+                Face::Serif,
+                self.ty.row,
+                heading_w,
+            );
+            let n = Lines::new(
+                self.measure,
+                self.words.ui(note),
+                Face::Sans,
+                self.ty.help,
+                heading_w,
+            );
+            let copy_h = q.height() + n.height() + 16.0;
+            let side_by_side =
+                safe.h < 2.0 * tap || (safe.w >= 2.0 * tap && safe.h < 2.0 * tap + copy_h);
+            let (columns, rows) = if side_by_side { (2.0, 1.0) } else { (1.0, 2.0) };
+            let heading_min = (safe.h - rows * tap).clamp(0.0, copy_h);
+            let h = tap.max(self.ty.row_h).min((safe.h - heading_min) / rows);
+            let w = safe.w / columns;
+            let top = safe.y + safe.h - h * rows;
+            let heading = Rect::new(safe.x + pad, safe.y, heading_w, top - safe.y);
+            if copy_h <= heading.h {
+                let y = heading.y + (heading.h - q.height() - n.height() - 4.0) * 0.5;
+                let ny = y + q.height() + 4.0;
+                q.draw(s, heading.x, y, QUESTION, 1.0, true);
+                n.draw(s, heading.x, ny, NOTE, 1.0, false);
+            } else if heading.h > 0.0 {
+                let size = self.ty.row * (heading.h / line).min(1.0);
+                self.text(
+                    s,
+                    self.words.ui(question),
+                    heading,
+                    Face::Serif,
+                    size,
+                    QUESTION,
+                    Align::Left,
+                );
+            }
+            s.rect(Rect::new(safe.x, top, safe.w, 1.0), RULE);
+            for (yes, label, code) in [(false, "keep_playing", KEEP), (true, action, ACCEPT)] {
+                let at = f32::from(u8::from(yes));
+                let (x, y) = if side_by_side {
+                    (safe.x + at * w, top)
+                } else {
+                    (safe.x, top + at * h)
+                };
+                let r = Rect::new(x, y, w, h);
+                let tint = self.answer(s, r, yes, code);
+                let text = Rect::new(x + pad, y, w - 2.0 * pad, h);
+                let size = self.ty.row * (h / line).min(1.0);
+                self.text(
+                    s,
+                    self.words.ui(label),
+                    text,
+                    Face::Serif,
+                    size,
+                    tint,
+                    Align::Center,
+                );
+            }
+        });
+        scene
+    }
+
+    fn answer(&self, s: &mut Scene, r: Rect, yes: bool, tag: u32) -> Color {
+        let keyed = self.model.bar() && self.model.yes() == yes;
+        let lit = self.model.hovered() == Some(Hit::Yes(yes));
+        let safe = !yes && self.model.modality() == Modality::Touch;
+        self.marker(s, r, keyed, false, lit || safe, self.pressed(tag), 1.0);
+        s.hit(r, tag);
+        if keyed || lit || !yes { HI } else { DANGER }
     }
 
     fn footer(&self, s: &mut Scene, strip: Strip, top: f32, bottom: f32) {
@@ -1002,21 +1114,11 @@ impl Card<'_, '_> {
     }
 }
 
-pub(super) fn layout(model: &MenuModel, metrics: &Metrics<'_>, measure: &dyn Measure) -> Scene {
-    let g = Geometry::new(metrics);
-    let shape = metrics.lay.shape;
-    let mut s = Scene::new(metrics.lay.ppp);
+fn regular(card: &Card<'_, '_>) -> Scene {
+    let g = Geometry::new(card.metrics);
+    let shape = card.shape;
+    let mut s = Scene::new(card.metrics.lay.ppp);
     g.backdrop(&mut s, shape);
-    let card = Card {
-        model,
-        metrics,
-        measure,
-        ty: Typography::new(&metrics.lay),
-        words: Words {
-            lang: model.store.lang(),
-        },
-        shape,
-    };
     let (above, head_gap, below) = match shape {
         Shape::Pillar if g.bottom - g.top < 680.0 => (20.0, 12.0, 12.0),
         Shape::Pillar => (44.0, 28.0, 24.0),
@@ -1025,7 +1127,7 @@ pub(super) fn layout(model: &MenuModel, metrics: &Metrics<'_>, measure: &dyn Mea
     };
     let y = card.heading(&mut s, g.left, g.top + above) + head_gap;
     let bottom = g.bottom - below;
-    let items = model.items();
+    let items = card.model.items();
     if shape == Shape::Split {
         let (run, quick) = items.split_at(
             items
@@ -1034,7 +1136,7 @@ pub(super) fn layout(model: &MenuModel, metrics: &Metrics<'_>, measure: &dyn Mea
                 .count(),
         );
         let quick_cap = Lines::new(
-            measure,
+            card.measure,
             card.words.ui("quick_settings"),
             Face::Serif,
             card.ty.caption,
@@ -1043,7 +1145,7 @@ pub(super) fn layout(model: &MenuModel, metrics: &Metrics<'_>, measure: &dyn Mea
         let cap_h = quick_cap.height();
         let quick_min: f32 = quick
             .iter()
-            .map(|&i| Row::new(&card, i, g.right.w, 1.0, true).base)
+            .map(|&i| Row::new(card, i, g.right.w, 1.0, true).base)
             .sum();
         let quick_y = (bottom - quick_min - cap_h - 18.0).max(g.top + 20.0);
         quick_cap.draw(
@@ -1051,18 +1153,18 @@ pub(super) fn layout(model: &MenuModel, metrics: &Metrics<'_>, measure: &dyn Mea
             g.right.x,
             quick_y,
             ACCENT,
-            if model.ask().is_some() { 0.3 } else { 1.0 },
+            if card.model.ask().is_some() { 0.3 } else { 1.0 },
             true,
         );
         s.rect(g.right.at(quick_y + cap_h + 7.0, 1.0), RULE);
         card.rows(&mut s, g.right, quick, quick_y + cap_h + 18.0..bottom, true);
-        let (left_space, _) = match model.ask() {
+        let (left_space, _) = match card.model.ask() {
             Some(ask) => card.confirm(&mut s, g.left, ask, y, bottom),
             None => card.rows(&mut s, g.left, run, y..bottom, false),
         };
         card.footer(&mut s, g.left, y, left_space - 12.0);
     } else {
-        let (_, end) = if let Some(ask) = model.ask() {
+        let (_, end) = if let Some(ask) = card.model.ask() {
             card.confirm(&mut s, g.left, ask, y + 12.0, bottom)
         } else {
             card.rows(&mut s, g.left, &items, y..bottom, false)
@@ -1070,4 +1172,163 @@ pub(super) fn layout(model: &MenuModel, metrics: &Metrics<'_>, measure: &dyn Mea
         card.footer(&mut s, g.left, end + 10.0, bottom);
     }
     s
+}
+
+pub(super) enum CardLayout {
+    Ready(Scene),
+    Scroll(ScrollCard),
+}
+
+impl CardLayout {
+    pub(super) fn new(model: &MenuModel, metrics: &Metrics<'_>, measure: &dyn Measure) -> Self {
+        let card = Card::new(model, metrics, measure);
+        let regular = regular(&card);
+        let [x, y, w, h] = metrics
+            .safe
+            .rect(metrics.size.0, metrics.size.1)
+            .map(|v| v / metrics.lay.ppp);
+        let safe = Rect::new(x, y, w, h);
+        if !metrics.lay.touch || regular.hits.iter().all(|hit| fits(hit.rect, safe)) {
+            return Self::Ready(regular);
+        }
+        if let Some(ask) = model.ask() {
+            Self::Ready(card.compact_confirm(safe, ask))
+        } else {
+            Self::Scroll(ScrollCard::new(&card, safe))
+        }
+    }
+
+    pub(super) fn geometry(&self) -> Option<&ListGeometry> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Scroll(card) => Some(&card.geometry),
+        }
+    }
+
+    pub(super) fn scene(
+        self,
+        model: &MenuModel,
+        metrics: &Metrics<'_>,
+        measure: &dyn Measure,
+    ) -> Scene {
+        match self {
+            Self::Ready(scene) => scene,
+            Self::Scroll(card) => card.scene(model, metrics, measure),
+        }
+    }
+}
+
+fn fits(r: Rect, bounds: Rect) -> bool {
+    r.x >= bounds.x - 0.01
+        && r.y >= bounds.y - 0.01
+        && r.x + r.w <= bounds.x + bounds.w + 0.01
+        && r.y + r.h <= bounds.y + bounds.h + 0.01
+}
+
+pub(super) struct ScrollCard {
+    safe: Rect,
+    list: Rect,
+    strip: Strip,
+    heading: Rect,
+    rows: Vec<Row>,
+    geometry: ListGeometry,
+}
+
+impl ScrollCard {
+    fn new(card: &Card<'_, '_>, safe: Rect) -> Self {
+        let tap = card.ty.tap;
+        let gutter = 10.0f32.min((safe.w - tap).max(0.0));
+        let pad = 12.0f32.min((safe.w - gutter - tap).max(0.0) / 2.0);
+        let strip = Strip {
+            band_x: safe.x,
+            band_w: safe.w - gutter,
+            x: safe.x + pad,
+            w: (safe.w - gutter - 2.0 * pad).max(1.0),
+        };
+        let rows: Vec<_> = card
+            .model
+            .items()
+            .into_iter()
+            .map(|it| Row::new(card, it, strip.w, 1.0, false))
+            .collect();
+        let tallest = rows.iter().map(|row| row.min).fold(0.0, f32::max);
+        let title_h = card.measure.line(Face::Serif, card.ty.title).height + 6.0;
+        let head = if safe.h >= title_h + tallest {
+            title_h
+        } else {
+            0.0
+        };
+        let heading = strip.at(safe.y, head);
+        let list = Rect::new(safe.x, safe.y + head, safe.w, safe.h - head);
+        let mut tops = vec![0.0];
+        for row in &rows {
+            tops.push(tops.last().copied().unwrap_or_default() + row.min.min(list.h));
+        }
+        Self {
+            safe,
+            list,
+            strip,
+            heading,
+            rows,
+            geometry: ListGeometry {
+                tops,
+                height: list.h,
+            },
+        }
+    }
+
+    fn scene(self, model: &MenuModel, metrics: &Metrics<'_>, measure: &dyn Measure) -> Scene {
+        let card = Card::new(model, metrics, measure);
+        let mut scene = Scene::new(metrics.lay.ppp);
+        scene.clipped(self.safe, |s| {
+            s.rect(self.safe, PANEL);
+            if self.heading.h > 0.0 {
+                card.text(
+                    s,
+                    card.words.ui("paused_title"),
+                    self.heading,
+                    Face::Serif,
+                    card.ty.title,
+                    HI,
+                    Align::Left,
+                );
+            }
+            s.hit(self.list, CARD_LIST);
+            let offset = model.scroll();
+            let clip = Rect {
+                w: self.strip.band_w,
+                ..self.list
+            };
+            s.clipped(clip, |s| {
+                for (row, span) in self.rows.into_iter().zip(self.geometry.tops.windows(2)) {
+                    let top = self.list.y + span[0] - offset;
+                    let h = span[1] - span[0];
+                    let bottom = self.list.y + self.list.h;
+                    if top < bottom && top + h > self.list.y {
+                        row.draw(
+                            &card,
+                            s,
+                            self.strip,
+                            top,
+                            h,
+                            fits(self.strip.band_at(top, h), clip),
+                        );
+                    }
+                }
+            });
+            s.hits.retain(|hit| {
+                hit.tag == CARD_LIST
+                    || (hit.rect.w > 0.0 && hit.rect.h > 0.0 && fits(hit.rect, clip))
+            });
+            let content = self.geometry.tops.last().copied().unwrap_or_default();
+            if content > self.list.h && self.list.w > clip.w {
+                let h = self.list.h * self.list.h / content;
+                let y =
+                    self.list.y + (self.list.h - h) * (offset / (content - self.list.h)).min(1.0);
+                let x = clip.x + clip.w + (self.list.w - clip.w) * 0.3;
+                s.rect(Rect::new(x, y, (self.list.w - clip.w) * 0.4, h), HELP);
+            }
+        });
+        scene
+    }
 }
