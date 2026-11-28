@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -32,6 +33,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -93,14 +95,13 @@ import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -124,6 +125,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -136,6 +139,7 @@ import androidx.window.core.layout.WindowHeightSizeClass
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.RadioButton
@@ -278,8 +282,18 @@ private fun Typography.forLang(lang: String): Typography {
         localeList = locale,
         lineBreak = if (lang == "ja") LineBreak(LineBreak.Strategy.HighQuality, LineBreak.Strictness.Strict, LineBreak.WordBreak.Phrase) else lineBreak,
     )
-    return copy(displayLarge.f(), displayMedium.f(), displaySmall.f(), headlineLarge.f(), headlineMedium.f(), headlineSmall.f(),
-        titleLarge.f(), titleMedium.f(), titleSmall.f(), bodyLarge.f(), bodyMedium.f(), bodySmall.f(), labelLarge.f(), labelMedium.f(), labelSmall.f())
+    return copy(
+        displayLarge.f(), displayMedium.f(), displaySmall.f(),
+        headlineLarge.f(), headlineMedium.f(), headlineSmall.f(),
+        titleLarge.f(), titleMedium.f(), titleSmall.f(),
+        bodyLarge.f(), bodyMedium.f(), bodySmall.f(),
+        labelLarge.f(), labelMedium.f(), labelSmall.f(),
+        displayLargeEmphasized.f(), displayMediumEmphasized.f(), displaySmallEmphasized.f(),
+        headlineLargeEmphasized.f(), headlineMediumEmphasized.f(), headlineSmallEmphasized.f(),
+        titleLargeEmphasized.f(), titleMediumEmphasized.f(), titleSmallEmphasized.f(),
+        bodyLargeEmphasized.f(), bodyMediumEmphasized.f(), bodySmallEmphasized.f(),
+        labelLargeEmphasized.f(), labelMediumEmphasized.f(), labelSmallEmphasized.f(),
+    )
 }
 
 @Composable
@@ -348,7 +362,10 @@ private fun Screen(groups: List<Group>, rows: List<Setting>, data: GameData, act
     val cats = categories(rows, data, devOn)
     val fontScale = LocalDensity.current.fontScale
     val large = fontScale > 1.15f
-    val select = { d: Dest -> dest = d; if (d != Dest.Settings) cat = null }
+    val select = { d: Dest ->
+        if (d == Dest.Settings && dest != d) cat = null
+        dest = d
+    }
     val openCat = { id: String -> cat = id; dest = Dest.Settings }
     Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
         if (wide) {
@@ -368,56 +385,61 @@ private fun Screen(groups: List<Group>, rows: List<Setting>, data: GameData, act
                 }
             }
         }
-        val barSides = WindowInsetsSides.Top + WindowInsetsSides.End + if (wide) WindowInsetsSides.Bottom else WindowInsetsSides.Start
-        Scaffold(
-            modifier = Modifier.weight(1f),
-            containerColor = MaterialTheme.colorScheme.surface,
-            contentWindowInsets = WindowInsets.safeDrawing.only(
-                WindowInsetsSides.End + WindowInsetsSides.Bottom + if (wide) WindowInsetsSides.Top else WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
-            topBar = {
-                if (dest != Dest.Home) {
-                    val sub = cats.firstOrNull { it.id == cat }.takeIf { dest == Dest.Settings && !wide }
-                    TopAppBar(
-                        windowInsets = WindowInsets.safeDrawing.only(barSides),
-                        navigationIcon = {
-                            if (sub != null) IconButton(onClick = { cat = null }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, str(R.string.back)) }
-                        },
-                        title = { Text(sub?.title ?: str(dest.label), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        actions = {
-                            when (dest) {
-                                Dest.Settings -> ResetMenu(act)
-                                Dest.Replays -> ReplaysActions(act)
-                                else -> {}
+        Column(Modifier.weight(1f).fillMaxHeight()) {
+            Box(Modifier.weight(1f)) {
+                LauncherPageTransition(dest) { page ->
+                    val barSides = WindowInsetsSides.Top + WindowInsetsSides.End +
+                        if (wide) WindowInsetsSides.Bottom else WindowInsetsSides.Start
+                    Scaffold(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        contentWindowInsets = WindowInsets.safeDrawing.only(barSides),
+                        topBar = {
+                            if (page != Dest.Home) {
+                                val sub = cats.firstOrNull { it.id == cat }.takeIf { page == Dest.Settings && !wide }
+                                TopAppBar(
+                                    windowInsets = WindowInsets.safeDrawing.only(barSides),
+                                    navigationIcon = {
+                                        if (sub != null) IconButton(onClick = { cat = null }) {
+                                            Icon(Icons.AutoMirrored.Filled.ArrowBack, str(R.string.back))
+                                        }
+                                    },
+                                    title = { Text(sub?.title ?: str(page.label), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    actions = {
+                                        when (page) {
+                                            Dest.Settings -> ResetMenu(act)
+                                            Dest.Replays -> ReplaysActions(act)
+                                            else -> {}
+                                        }
+                                    },
+                                )
                             }
                         },
-                    )
-                }
-            },
-            bottomBar = {
-                if (!wide) {
-                    NavigationBar {
-                        Dest.entries.forEach { d ->
-                            NavigationBarItem(selected = dest == d, onClick = { select(d) },
-                                icon = { Icon(d.icon, null) },
-                                label = { Text(str(d.label), maxLines = 1, softWrap = false,
-                                    fontSize = if (large) 10.sp else MaterialTheme.typography.labelMedium.fontSize) })
+                    ) { pad ->
+                        Box(Modifier.fillMaxSize().padding(pad)) {
+                            when (page) {
+                                Dest.Home -> HomeScreen(data, rows, canPlay, blocked, wide, act, summary, homeScroll, homeHeroScroll, homeSideScroll,
+                                    play = { if (canPlay) act.play() else blocked = true },
+                                    openStats = { select(Dest.Stats) }, openData = { openCat(DATA_CAT) },
+                                    openBad = { rows.firstOrNull { !it.ok() }?.let { r -> openCat(categoryOf(r, cats)) } })
+                                Dest.Settings -> SettingsScreen(cats, cat, wide, data, act, showInfo, toggleDev, select = { cat = it }) { r ->
+                                    cat = categoryOf(r, cats)
+                                    editorKey = r.e.key
+                                }
+                                Dest.Replays -> ReplaysScreen(rows, act)
+                                Dest.Stats -> statsState.SaveableStateProvider(Dest.Stats.name) { StatsScreen(rows, wide, stats) }
+                            }
                         }
                     }
                 }
-            },
-        ) { pad ->
-            Box(Modifier.fillMaxSize().padding(pad)) {
-                when (dest) {
-                    Dest.Home -> HomeScreen(data, rows, canPlay, blocked, wide, act, summary, homeScroll, homeHeroScroll, homeSideScroll,
-                        play = { if (canPlay) act.play() else blocked = true },
-                        openStats = { select(Dest.Stats) }, openData = { openCat(DATA_CAT) },
-                        openBad = { rows.firstOrNull { !it.ok() }?.let { r -> openCat(categoryOf(r, cats)) } })
-                    Dest.Settings -> SettingsScreen(cats, cat, wide, data, act, showInfo, toggleDev, select = { cat = it }) { r ->
-                        cat = categoryOf(r, cats)
-                        editorKey = r.e.key
+            }
+            if (!wide) {
+                NavigationBar {
+                    Dest.entries.forEach { d ->
+                        NavigationBarItem(selected = dest == d, onClick = { select(d) },
+                            icon = { Icon(d.icon, null) },
+                            label = { Text(str(d.label), maxLines = 1, softWrap = false,
+                                fontSize = if (large) 10.sp else MaterialTheme.typography.labelMedium.fontSize) })
                     }
-                    Dest.Replays -> ReplaysScreen(rows, act)
-                    Dest.Stats -> statsState.SaveableStateProvider(Dest.Stats.name) { StatsScreen(rows, wide, stats) }
                 }
             }
         }
@@ -518,13 +540,14 @@ private fun Hero(canPlay: Boolean, blocked: Boolean, dataOk: Boolean, wide: Bool
         .background(Brush.verticalGradient(listOf(Color(0xFF0D1133), Color(0xFF28195B))))) {
         Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.fillMaxSize())
     }
-    Text(str(R.string.title), style = MaterialTheme.typography.headlineLarge, textAlign = TextAlign.Center)
+    Text(str(R.string.title), style = MaterialTheme.typography.headlineLargeEmphasized, textAlign = TextAlign.Center)
     Text(str(R.string.title_ja), style = MaterialTheme.typography.titleMedium.copy(localeList = LocaleList("ja")),
         color = c.onSurfaceVariant, textAlign = TextAlign.Center)
     Spacer(Modifier.height(4.dp))
     val label = str(R.string.play)
     Button(
         onClick = play,
+        shapes = ButtonDefaults.shapes(shape = MaterialTheme.shapes.extraLarge, pressedShape = MaterialTheme.shapes.medium),
         enabled = !LocalSaves.current.restoring,
         modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth().heightIn(min = 64.dp).semantics { contentDescription = label },
         colors = if (canPlay) ButtonDefaults.buttonColors() else
@@ -532,7 +555,7 @@ private fun Hero(canPlay: Boolean, blocked: Boolean, dataOk: Boolean, wide: Bool
     ) {
         Icon(Icons.Default.PlayArrow, null, Modifier.size(28.dp))
         Spacer(Modifier.width(8.dp))
-        Text(label, style = MaterialTheme.typography.titleLarge, maxLines = 1, softWrap = false)
+        Text(label, style = MaterialTheme.typography.titleLargeEmphasized, maxLines = 1, softWrap = false)
     }
     if (blocked) {
         Text(str(if (dataOk) R.string.play_fix_settings else R.string.play_need_data), color = c.error, textAlign = TextAlign.Center,
@@ -609,7 +632,10 @@ private fun DataCard(d: GameData, act: LauncherActions) {
         } else {
             Text(str(R.string.data_need), style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
             if (st.outcome !is ImportOutcome.Done) ImportOutcomeText()
-            Button(onClick = act::importGame, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            Button(
+                onClick = act::importGame,
+                shapes = ButtonDefaults.shapes(shape = MaterialTheme.shapes.large, pressedShape = MaterialTheme.shapes.small),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
                 Text(japaneseWrap(str(R.string.import_files)), textAlign = TextAlign.Center)
             }
@@ -678,11 +704,16 @@ private fun SettingsScreen(
                 }
             }
         }
-    } else if (shown == null) {
-        CategoryList(cats, sections, null, chevron = true, Modifier.fillMaxSize(), select)
     } else {
-        details.SaveableStateProvider("compact:${shown.id}") {
-            CategoryPage(shown, rememberSettingsDetailState(), data, act, showInfo, toggleDev, edit, Modifier.fillMaxSize())
+        LauncherPageTransition(shown?.id, depth = { if (it == null) 0 else 1 }) { id ->
+            val page = cats.firstOrNull { it.id == id }
+            if (page == null) {
+                CategoryList(cats, sections, null, chevron = true, Modifier.fillMaxSize(), select)
+            } else {
+                details.SaveableStateProvider("compact:${page.id}") {
+                    CategoryPage(page, rememberSettingsDetailState(), data, act, showInfo, toggleDev, edit, Modifier.fillMaxSize())
+                }
+            }
         }
     }
 }
@@ -976,27 +1007,44 @@ private fun SettingRow(r: Setting, act: LauncherActions, showInfo: (String, Stri
         ) { Switch(checked = r.value == "on", onCheckedChange = null, enabled = enabled) }
         choices != null -> {
             BoxWithConstraints {
-                // Segments only while every label fits on one line; otherwise a list dialog, so no label is cut.
                 val measurer = rememberTextMeasurer()
-                val style = MaterialTheme.typography.labelLarge
-                val density = LocalDensity.current
-                val perSegment = (maxWidth - 32.dp) / choices.size - 24.dp
-                val fits = choices.size <= 3 && e.key != "game_text" && choices.all { (_, l) ->
-                    with(density) { measurer.measure(l, style).size.width.toDp() } <= perSegment
+                val height = 48.dp
+                val style = ButtonDefaults.textStyleFor(height)
+                val padding = ToggleButtonDefaults.contentPaddingFor(height)
+                val layout = LocalLayoutDirection.current
+                val horizontalPadding = padding.calculateStartPadding(layout) + padding.calculateEndPadding(layout)
+                val widths = with(LocalDensity.current) {
+                    choices.map { (_, label) ->
+                        (measurer.measure(label, style, softWrap = false).size.width + 1).toDp() + horizontalPadding
+                    }
                 }
-                if (fits) {
+                val gap = ButtonGroupDefaults.ConnectedSpaceBetween
+                if (choices.size in 2..3 && e.key != "game_text" &&
+                    widths.reduce(Dp::plus) + gap * (choices.size - 1) <= maxWidth - 32.dp) {
                     ShellRow(t.label, summary, info = info, below = {
-                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        val colors = ToggleButtonDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerHighest)
+                        Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(gap)) {
                             choices.forEachIndexed { i, (v, label) ->
-                                SegmentedButton(
-                                    selected = r.value == v,
+                                val checked = r.value == v
+                                val shapes = when (i) {
+                                    0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                    choices.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                                }
+                                ToggleButton(
+                                    checked = checked,
                                     enabled = enabled,
-                                    onClick = { act.change(r, v) },
-                                    modifier = Modifier.testTag("setting_${e.key}_$v").semantics { testTagsAsResourceId = true },
-                                    shape = SegmentedButtonDefaults.itemShape(i, choices.size),
-                                    icon = {},
-                                    colors = SegmentedButtonDefaults.colors(inactiveContainerColor = Color.Transparent),
-                                ) { Text(label, maxLines = 1, softWrap = false) }
+                                    onCheckedChange = { if (it) act.change(r, v) },
+                                    shapes = shapes,
+                                    colors = colors,
+                                    contentPadding = padding,
+                                    modifier = Modifier.weight(widths[i].value).heightIn(min = height)
+                                        .testTag("setting_${e.key}_$v").semantics {
+                                            testTagsAsResourceId = true
+                                            role = Role.RadioButton
+                                            selected = checked
+                                        },
+                                ) { Text(label, style = style, maxLines = 1, softWrap = false) }
                             }
                         }
                     })

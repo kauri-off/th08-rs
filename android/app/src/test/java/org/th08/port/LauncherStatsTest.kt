@@ -124,9 +124,13 @@ class LauncherStatsTest {
         }
         val play = label(R.string.play)
         val bounds = play.getUnclippedBoundsInRoot()
-        summary.complete(Result.success(summary()))
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { summary.complete(Result.success(summary())) }
+        repeat(12) {
+            compose.mainClock.advanceTimeByFrame()
+            assertEquals(bounds, play.getUnclippedBoundsInRoot())
+        }
         label(R.string.home_best).assertIsDisplayed()
-        assertEquals(bounds, play.getUnclippedBoundsInRoot())
     }
 
     @Test

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -201,7 +202,7 @@ fun ImportRows(d: GameData, act: LauncherActions) {
         }
         ShellRow(title, str(R.string.import_keep_open), below = {
             if (st.total > 0) {
-                LinearProgressIndicator(progress = { st.done.toFloat() / st.total }, Modifier.fillMaxWidth())
+                LinearWavyProgressIndicator(progress = { st.done.toFloat() / st.total }, Modifier.fillMaxWidth(), waveSpeed = 0.dp)
             } else {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
