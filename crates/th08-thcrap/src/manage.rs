@@ -1,5 +1,4 @@
-//! Translation packs for the launchers: the server's languages with an estimated coverage, install / update into
-//! `<config>/packs/lang_<code>` (download cache `<config>/thcrap`), remove.
+//! Translation pack discovery, coverage, installation and removal.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -50,7 +49,52 @@ fn th08_text(name: &str) -> bool {
 
 // Every server language that has (or inherits) th08 files, by id.
 pub fn server_languages(c: &Client) -> Result<Vec<ServerLang>> {
-    let langs = c.languages()?;
+    server_languages_with(|url| c.get(url))
+}
+
+struct CatalogPatch {
+    base: Vec<String>,
+    text: BTreeSet<String>,
+    images: usize,
+    revision: String,
+}
+
+fn catalog_patch(get: &impl Fn(&str) -> Result<Vec<u8>>, id: &str) -> Result<CatalogPatch> {
+    let base_url = format!("{}{id}/", thpatch::SERVER);
+    let raw = get(&format!("{base_url}files.js")).context("read files.js")?;
+    let mut text = BTreeSet::new();
+    let mut images = 0;
+    for (name, crc) in thpatch::json_object(&raw, "files.js")? {
+        let is_text = th08_text(&name);
+        let is_image = thpatch::is_image(&name);
+        if crc.is_null() || !(is_text || is_image) {
+            continue;
+        }
+        thpatch::file_crc(&crc).with_context(|| format!("files.js: invalid CRC for {name}"))?;
+        if is_text {
+            text.insert(name);
+        }
+        images += usize::from(is_image);
+    }
+    let meta = get(&format!("{base_url}patch.js")).context("read patch.js")?;
+    let base = thpatch::language_dependencies(&meta).context("patch.js dependencies")?;
+    Ok(CatalogPatch {
+        base,
+        text,
+        images,
+        revision: thpatch::revision(&raw),
+    })
+}
+
+fn server_languages_with(get: impl Fn(&str) -> Result<Vec<u8>> + Sync) -> Result<Vec<ServerLang>> {
+    let repo = thpatch::json_object(&get(&format!("{}repo.js", thpatch::SERVER))?, "repo.js")?;
+    let langs: Vec<_> = repo
+        .get("patches")
+        .and_then(serde_json::Value::as_object)
+        .context("repo.js: no patches")?
+        .iter()
+        .filter(|(id, _)| thpatch::valid_lang(id))
+        .collect();
     let rows = std::sync::Mutex::new(BTreeMap::new());
     let next = std::sync::atomic::AtomicUsize::new(0);
     crate::parallel(8, || {
@@ -59,47 +103,31 @@ pub fn server_languages(c: &Client) -> Result<Vec<ServerLang>> {
             let Some((id, title)) = langs.get(i) else {
                 break;
             };
-            let Ok(raw) = thpatch::files_js(c, id) else {
-                continue;
-            };
-            let Ok(files) = thpatch::file_list(&raw) else {
-                continue;
-            };
-            let deps = c
-                .patch("thpatch", id)
-                .map(|p| p.dependencies())
-                .unwrap_or_default();
-            let base: Vec<String> = deps
-                .into_iter()
-                .filter(|(r, d)| r == "thpatch" && thpatch::valid_lang(d))
-                .map(|(_, d)| d)
-                .collect();
-            let text: BTreeSet<String> = files.keys().filter(|n| th08_text(n)).cloned().collect();
-            let images = files.keys().filter(|n| thpatch::is_image(n)).count();
-            crate::lock(&rows).insert(
-                id.clone(),
-                (title.clone(), base, text, images, thpatch::revision(&raw)),
-            );
+            let patch = catalog_patch(&get, id).with_context(|| format!("language {id}"));
+            crate::lock(&rows).insert(id.as_str(), (title.as_str().unwrap_or(""), patch));
         }
     });
     let rows = rows
         .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .into_iter()
+        .map(|(id, (title, patch))| Ok((id, (title, patch?))))
+        .collect::<Result<BTreeMap<_, _>>>()?;
     let mut out = Vec::new();
-    for (id, (title, _, own, _, rev)) in &rows {
+    for (&id, &(title, ref patch)) in &rows {
         // Base chain, nearest first; files of the whole chain count.
         let mut base = Vec::new();
         let mut text = BTreeSet::new();
         let mut images = 0;
-        let mut todo = vec![id.clone()];
+        let mut todo = vec![id];
         while let Some(l) = todo.pop() {
             if base.contains(&l) || base.len() > 8 {
                 continue;
             }
-            if let Some((_, b, t, im, _)) = rows.get(&l) {
-                text.extend(t.iter().cloned());
-                images = images.max(*im);
-                todo.extend(b.iter().rev().cloned());
+            if let Some((_, p)) = rows.get(l) {
+                text.extend(&p.text);
+                images = images.max(p.images);
+                todo.extend(p.base.iter().rev().map(String::as_str));
             }
             base.push(l);
         }
@@ -109,13 +137,13 @@ pub fn server_languages(c: &Client) -> Result<Vec<ServerLang>> {
             continue;
         }
         out.push(ServerLang {
-            id: id.clone(),
-            title: title.clone(),
-            base,
-            text_files: own.len().min(TEXT_FILES),
+            id: id.to_string(),
+            title: title.to_string(),
+            base: base.into_iter().map(str::to_string).collect(),
+            text_files: patch.text.len().min(TEXT_FILES),
             chain_files,
             images,
-            revision: rev.clone(),
+            revision: patch.revision.clone(),
         });
     }
     Ok(out)
@@ -241,6 +269,68 @@ pub fn remove(code: &str, config: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_failures_require_a_complete_retry() {
+        let fixture = |path: &str| -> &'static [u8] {
+            match path {
+                "repo.js" => {
+                    br#"{"patches":{"lang_one":"One","lang_two":"Two","lang_three":"Three","lang_empty":"Empty"}}"#
+                }
+                "lang_one/files.js" => br#"{"th08/spells.js":7}"#,
+                "lang_two/files.js" => br#"{"th08/data/title.png":11}"#,
+                "lang_empty/files.js" => br#"{"th08/spells.js":null,"th07/spells.js":9}"#,
+                "lang_three/patch.js" => br#"{"dependencies":["thpatch/lang_one"]}"#,
+                "lang_three/files.js" | "lang_one/patch.js" | "lang_two/patch.js"
+                | "lang_empty/patch.js" => b"{}",
+                _ => panic!("unexpected request for {path}"),
+            }
+        };
+
+        for (path, replacement, reason) in [
+            ("lang_one/files.js", None, "connection reset"),
+            ("lang_two/files.js", Some("["), "files.js"),
+            (
+                "lang_two/files.js",
+                Some(r#"{"th08/data/title.png":"invalid"}"#),
+                "invalid CRC",
+            ),
+            ("lang_three/patch.js", None, "connection reset"),
+            ("lang_three/patch.js", Some("{"), "patch.js"),
+            (
+                "lang_three/patch.js",
+                Some(r#"{"dependencies":"thpatch/lang_one"}"#),
+                "dependencies must be an array",
+            ),
+        ] {
+            let read = |fail: bool| {
+                server_languages_with(|url| {
+                    let request = url.strip_prefix(thpatch::SERVER).unwrap();
+                    if fail && request == path {
+                        return replacement
+                            .map(|body| body.as_bytes().to_vec())
+                            .context("connection reset");
+                    }
+                    Ok(fixture(request).to_vec())
+                })
+            };
+            let error = format!("{:#}", read(true).unwrap_err());
+            let (id, file) = path.split_once('/').unwrap();
+            assert!(
+                error.contains(id) && error.contains(file) && error.contains(reason),
+                "{error}"
+            );
+
+            let rows = read(false).unwrap();
+            assert_eq!(
+                rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+                ["lang_one", "lang_three", "lang_two"]
+            );
+            assert_eq!(rows[1].base, ["lang_one"]);
+            assert_eq!((rows[1].text_files, rows[1].chain_files), (0, 1));
+            assert_eq!(rows[2].images, 1);
+        }
+    }
 
     #[test]
     fn ids_and_estimate() {

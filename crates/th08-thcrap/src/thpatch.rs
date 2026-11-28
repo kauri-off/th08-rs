@@ -1,7 +1,4 @@
-//! thpatch patches for th08: the server's language list, a language patch and
-//! its dependency chain (`patch.js` `dependencies`, repos found through `repo.js` neighbours), and the cached download
-//! `<cache>/<lang>/<revision>/` of its th08 text, images and declared fonts. Downloads are untrusted data: names are
-//! checked, sizes capped, CRC32 checked against `files.js`, full `.end` scripts never fetched, only JSON is parsed.
+//! thpatch repository access, patch metadata and cached downloads.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -85,7 +82,7 @@ pub fn revision(files_js: &[u8]) -> String {
     h.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-fn json_object(b: &[u8], what: &str) -> Result<Map<String, Value>> {
+pub(crate) fn json_object(b: &[u8], what: &str) -> Result<Map<String, Value>> {
     let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
     match serde_json::from_slice(b).with_context(|| what.to_string())? {
         Value::Object(m) => Ok(m),
@@ -97,14 +94,34 @@ fn json_object(b: &[u8], what: &str) -> Result<Map<String, Value>> {
 pub fn file_list(files_js: &[u8]) -> Result<BTreeMap<String, u32>> {
     Ok(json_object(files_js, "files.js")?
         .into_iter()
-        .filter_map(|(k, v)| Some((k, u32::try_from(v.as_u64()?).ok()?)))
+        .filter_map(|(k, v)| Some((k, file_crc(&v)?)))
         .collect())
 }
 
-// `files.js` of a server language (for `--list`).
-pub fn files_js(c: &Client, lang: &str) -> Result<Vec<u8>> {
-    anyhow::ensure!(valid_lang(lang), "{lang}: not a lang_xx patch id");
-    c.get(&format!("{SERVER}{lang}/files.js"))
+pub(crate) fn file_crc(v: &Value) -> Option<u32> {
+    u32::try_from(v.as_u64()?).ok()
+}
+
+fn dependency_id<'a>(repo: &'a str, name: &'a str) -> Option<(&'a str, &'a str)> {
+    let (r, p) = name.split_once('/').unwrap_or((repo, name));
+    (valid_id(r) && valid_id(p)).then_some((r, p))
+}
+
+pub(crate) fn language_dependencies(patch_js: &[u8]) -> Result<Vec<String>> {
+    let meta = json_object(patch_js, "patch.js")?;
+    let Some(deps) = meta.get("dependencies") else {
+        return Ok(Vec::new());
+    };
+    let mut base = Vec::new();
+    for dep in deps.as_array().context("dependencies must be an array")? {
+        let name = dep.as_str().context("dependency must be a string")?;
+        let (repo, id) = dependency_id("thpatch", name)
+            .with_context(|| format!("invalid dependency ID {name:?}"))?;
+        if repo == "thpatch" && valid_lang(id) {
+            base.push(id.to_string());
+        }
+    }
+    Ok(base)
 }
 
 // One thcrap patch: where it lives, its patch.js and file list.
@@ -130,11 +147,8 @@ impl Patch {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(|d| match d.split_once('/') {
-                Some((r, p)) => (r.to_string(), p.to_string()),
-                None => (self.repo.clone(), d.to_string()),
-            })
-            .filter(|(r, p)| valid_id(r) && valid_id(p))
+            .filter_map(|d| dependency_id(&self.repo, d))
+            .map(|(r, p)| (r.to_string(), p.to_string()))
             .collect()
     }
 
@@ -240,20 +254,6 @@ impl Client {
             }
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("GET {url}")))
-    }
-
-    // Languages of the server (`repo.js` patches named `lang_…`): (id, title).
-    pub fn languages(&self) -> Result<Vec<(String, String)>> {
-        let repo = json_object(&self.get(&format!("{SERVER}repo.js"))?, "repo.js")?;
-        let patches = repo
-            .get("patches")
-            .and_then(Value::as_object)
-            .context("repo.js: no patches")?;
-        Ok(patches
-            .iter()
-            .filter(|(k, _)| valid_lang(k))
-            .map(|(k, t)| (k.clone(), t.as_str().unwrap_or("").to_string()))
-            .collect())
     }
 
     // Base URL of repo `id`: the server's `repo.js` neighbours are asked for their `repo.js` id until it matches.

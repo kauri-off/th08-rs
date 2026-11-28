@@ -207,16 +207,7 @@ impl Manager {
     pub fn load_list(&self) -> bool {
         self.start("", |r| async move {
             let c = Client::new();
-            match rounds(&c, &r, || manage::server_languages(&c)).await {
-                Ok(l) => {
-                    super::lock(&r.state).server = Some(l);
-                    None
-                }
-                Err(e) => Some(Outcome::Failed {
-                    lang: "thpatch.net".into(),
-                    error: format!("{e:#}"),
-                }),
-            }
+            r.finish_list(rounds(&c, &r, || manage::server_languages(&c)).await)
         })
     }
 
