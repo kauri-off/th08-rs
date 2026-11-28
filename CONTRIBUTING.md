@@ -27,7 +27,7 @@ Port-only code (launcher, settings, platform, rendering backend, tools, `xtask`)
 ## Code and comments
 
 The comment rules (one `//!` line per module with its spec section, citations only where they add something, kept
-quirks explained in 1–3 lines, no process history in code) are in [CLAUDE.md](CLAUDE.md). They apply to people and AI
+quirks explained in 1–3 lines, no process history in code) are in [AGENTS.md](AGENTS.md). They apply to people and AI
 agents alike. Parity rules for logic and drawing: [docs/PARITY_POLICY.md](docs/PARITY_POLICY.md).
 
 ## Checks
@@ -129,7 +129,7 @@ with `live: true` is shown in the in-game port menu, which only writes `Settings
 
 ### The maintainer's machine
 
-[CLAUDE.md](CLAUDE.md) "Worktrees and heavy runs" describes the maintainer's setup, which its AI agents follow:
+[AGENTS.md](AGENTS.md) "Worktrees and heavy runs" describes the maintainer's setup, which its AI agents follow:
 heavy runs go through the job queue `tools/q` (systemd user units sharing one machine between parallel worktrees),
 local state lives in the gitignored `devdata/`, and `tools/arch_job` / `tools/batch_job` queue arch_check and the
 replay batch. None of it is needed elsewhere: run the commands above directly.
