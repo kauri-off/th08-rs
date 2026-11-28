@@ -3,7 +3,6 @@
 use super::touch::{Ctl, Screen, TouchView};
 use crate::i18n::{self, Lang};
 use crate::transport::Action;
-use egui::{Align2, Color32, FontId, Pos2, Stroke};
 use th08_render::gfx::{Overlay, OverlayLayout};
 use th08_ui::scene::{Color, Face, Polygon, Rect, Ring, Round, Scene, Text};
 use th08_ui::text::{LineMetrics, Measure, wrap_lines};
@@ -23,41 +22,6 @@ pub(crate) fn label(lang: Lang, c: Ctl, s: Screen) -> &'static str {
         (Ctl::Menu, _) => "touch_menu",
     };
     i18n::ui(lang, id)
-}
-
-#[expect(clippy::cast_sign_loss, reason = "alpha is clamped to 0–1 first")]
-pub(crate) fn white(a: f32) -> Color32 {
-    Color32::from_white_alpha((a.clamp(0.0, 1.0) * 255.0) as u8)
-}
-
-#[expect(clippy::cast_sign_loss, reason = "alpha is clamped to 0–1 first")]
-fn accent(a: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 120, 160, (a.clamp(0.0, 1.0) * 255.0) as u8)
-}
-
-pub(crate) fn button(p: &egui::Painter, centre: Pos2, r: f32, text: &str, a: f32, lit: bool) {
-    let fill = if lit {
-        accent(a * 0.7)
-    } else {
-        white(a * 0.18)
-    };
-    p.circle(centre, r, fill, Stroke::new(2.0, white(a * 0.8)));
-    let colour = white(a.max(0.3) * 1.6);
-    let mut size = (r * 0.42).clamp(8.0, 28.0);
-    let width = p
-        .layout_no_wrap(text.to_owned(), FontId::proportional(size), colour)
-        .size()
-        .x;
-    if width > r * 1.7 {
-        size = (size * r * 1.7 / width).max(6.0);
-    }
-    p.text(
-        centre,
-        Align2::CENTER_CENTER,
-        text,
-        FontId::proportional(size),
-        colour,
-    );
 }
 
 const FACE: Face = Face::OverlaySans;
