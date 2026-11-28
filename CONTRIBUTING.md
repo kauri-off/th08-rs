@@ -164,7 +164,7 @@ Arch (`pacman`).
 | `windows-exe` on Windows | the MSVC build tools (`x86_64-pc-windows-msvc`, as in the release workflow) |
 | `linux-appimage` | `curl` (xtask downloads appimagetool 1.9.1, sha256-pinned) |
 | `web` | `cargo install wasm-bindgen-cli --version 0.2.129` (must equal `wasm-bindgen` in `Cargo.lock`) |
-| `android-apk`, `tools/android_check` | JDK 17 (apt `openjdk-17-jdk`, pacman `jdk17-openjdk`); Android SDK with `platforms;android-36`, `build-tools;36.0.0`, `ndk;27.1.12297006` (`ANDROID_SDK`, else `ANDROID_HOME`, else `~/.local/share/android-sdk/Sdk`). Gradle comes from `android/gradlew` |
+| `android-apk`, `tools/android_check` | JDK 17 (apt `openjdk-17-jdk`, pacman `jdk17-openjdk`); Android SDK with `platforms;android-37.2`, `build-tools;36.0.0`, `ndk;27.1.12297006` (`ANDROID_SDK`, else `ANDROID_HOME`, else `~/.local/share/android-sdk/Sdk`). Gradle comes from `android/gradlew` |
 | Android emulator checks | the SDK `emulator` and an x86_64 system image (`--abi x86_64`), `adb` |
 | `tools/xplat_replays` | `rustup target add wasm32-wasip1`, `wasmtime`, apt `qemu-user` / pacman `qemu-user`, the NDK above, wine for the Windows run |
 | `tools/fmath_xplat/run.sh` | `node` (apt / pacman `nodejs`), `qemu-user`, the NDK |

@@ -74,7 +74,11 @@ data class PackState(
                     when (it.getString("kind")) {
                         "installed" -> PackOutcome.Installed(it.getString("lang"), it.getDouble("percent"))
                         "removed" -> PackOutcome.Removed(it.getString("lang"))
-                        else -> PackOutcome.Failed(it.getString("lang"), it.getString("error"))
+                        else -> {
+                            val lang = it.getString("lang")
+                            if (server != null && lang == "thpatch.net") null
+                            else PackOutcome.Failed(lang, it.getString("error"))
+                        }
                     }
                 },
                 installed = (0 until inst.length()).map { i ->

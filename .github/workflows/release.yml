@@ -159,7 +159,7 @@ jobs:
           packages: platform-tools
       - name: Android SDK packages
         run: |
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" > /dev/null
+          sdkmanager --install "platforms;android-37.2" "build-tools;36.0.0" "ndk;27.1.12297006" > /dev/null
           echo "ANDROID_SDK=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
       # Gradle itself comes from android/gradlew (pinned version and checksum); this action validates the wrapper jar.
