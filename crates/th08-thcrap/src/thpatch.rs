@@ -71,7 +71,7 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+            .all(|c| c.is_ascii_alphanumeric() || "_-'".contains(c))
 }
 
 // Source revision of a patch: SHA-256 (first 16 hex digits) of its `files.js` (thcrap's per-file CRC32 list), so
@@ -102,9 +102,8 @@ pub(crate) fn file_crc(v: &Value) -> Option<u32> {
     u32::try_from(v.as_u64()?).ok()
 }
 
-fn dependency_id<'a>(repo: &'a str, name: &'a str) -> Option<(&'a str, &'a str)> {
-    let (r, p) = name.split_once('/').unwrap_or((repo, name));
-    (valid_id(r) && valid_id(p)).then_some((r, p))
+fn split_dependency<'a>(repo: &'a str, name: &'a str) -> (&'a str, &'a str) {
+    name.rsplit_once('/').unwrap_or((repo, name))
 }
 
 pub(crate) fn language_dependencies(patch_js: &[u8]) -> Result<Vec<String>> {
@@ -115,9 +114,9 @@ pub(crate) fn language_dependencies(patch_js: &[u8]) -> Result<Vec<String>> {
     let mut base = Vec::new();
     for dep in deps.as_array().context("dependencies must be an array")? {
         let name = dep.as_str().context("dependency must be a string")?;
-        let (repo, id) = dependency_id("thpatch", name)
-            .with_context(|| format!("invalid dependency ID {name:?}"))?;
-        if repo == "thpatch" && valid_lang(id) {
+        let (repo, id) = split_dependency("thpatch", name);
+        if repo == "thpatch" && id.starts_with("lang_") {
+            anyhow::ensure!(valid_lang(id), "invalid language dependency ID {name:?}");
             base.push(id.to_string());
         }
     }
@@ -147,7 +146,8 @@ impl Patch {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter_map(|d| dependency_id(&self.repo, d))
+            .map(|d| split_dependency(&self.repo, d))
+            .filter(|(r, p)| valid_id(r) && valid_id(p))
             .map(|(r, p)| (r.to_string(), p.to_string()))
             .collect()
     }
@@ -237,23 +237,22 @@ impl Client {
     // Up to three attempts: a phone's connection drops single requests of a parallel batch.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn get(&self, url: &str) -> Result<Vec<u8>> {
-        let mut last = None;
-        for attempt in 0..3u64 {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(500 * attempt));
-            }
-            let r = self
-                .agent
+        let read = || {
+            self.agent
                 .get(url)
                 .call()
-                .with_context(|| format!("GET {url}"))
-                .and_then(|mut r| Ok(r.body_mut().with_config().limit(MAX_FILE).read_to_vec()?));
-            match r {
-                Ok(b) => return Ok(b),
-                Err(e) => last = Some(e),
+                .and_then(|mut r| r.body_mut().with_config().limit(MAX_FILE).read_to_vec())
+        };
+        for delay in [500, 1000] {
+            match read() {
+                Err(e @ ureq::Error::StatusCode(404)) => {
+                    return Err(e).with_context(|| format!("GET {url}"));
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(delay)),
+                Ok(body) => return Ok(body),
             }
         }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("GET {url}")))
+        read().with_context(|| format!("GET {url}"))
     }
 
     // Base URL of repo `id`: the server's `repo.js` neighbours are asked for their `repo.js` id until it matches.
@@ -330,18 +329,26 @@ impl Client {
     }
 
     fn visit(&self, repo: &str, id: &str, v: &mut Visit<'_>, depth: usize) -> Result<()> {
-        if depth > 8 || (v.langs_only && !valid_lang(id)) || !v.seen.insert(format!("{repo}/{id}"))
-        {
+        let language = repo == "thpatch" && valid_lang(id);
+        let key = format!("{repo}/{id}");
+        if (v.langs_only && !valid_lang(id)) || v.seen.contains(&key) {
             return Ok(());
         }
+        if depth > 8 {
+            anyhow::ensure!(
+                !language,
+                "language {id}: patch dependency chain exceeds eight levels"
+            );
+            return Ok(());
+        }
+        v.seen.insert(key);
         let p = match self.patch(repo, id) {
             Ok(p) => p,
-            // A missing dependency only costs its fonts (or its base text); the language itself must exist.
-            Err(e) if depth > 0 => {
+            Err(e) if !language => {
                 v.p.line(&format!("  dependency {repo}/{id}: {e:#}"));
                 return Ok(());
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e).with_context(|| format!("language {id}")),
         };
         for (r, d) in p.dependencies() {
             self.visit(&r, &d, v, depth + 1)?;
@@ -607,11 +614,9 @@ fn local_visit(
         .flatten()
         .filter_map(Value::as_str)
     {
-        let (r, p) = dep
-            .split_once('/')
-            .map_or((repo.clone(), dep), |(r, p)| (Some(r.to_string()), p));
-        if let (Some(root), Some(r)) = (repos, r)
-            && valid_id(&r)
+        let (r, p) = split_dependency(repo.as_deref().unwrap_or_default(), dep);
+        if let Some(root) = repos
+            && valid_id(r)
             && valid_lang(p)
         {
             local_visit(repos, &root.join(r).join(p), out, seen, depth + 1);
@@ -657,13 +662,12 @@ pub fn local_fonts(lang_dir: &Path) -> Fonts {
             .flatten()
             .filter_map(Value::as_str)
         {
-            let (r, p) = dep
-                .split_once('/')
-                .map_or((repo.clone(), dep.to_string()), |(r, p)| {
-                    (r.to_string(), p.to_string())
-                });
-            if let (Some(root), true) = (repos, valid_id(&r) && valid_id(&p)) {
-                stack.push((r.clone(), root.join(&r).join(&p), depth + 1));
+            let (r, p) = split_dependency(&repo, dep);
+            if let Some(root) = repos
+                && valid_id(r)
+                && valid_id(p)
+            {
+                stack.push((r.to_string(), root.join(r).join(p), depth + 1));
             }
         }
         order.push((format!("{repo}/{id}"), d, meta));
@@ -767,7 +771,7 @@ mod tests {
     #[test]
     fn dependencies_and_fonts() {
         let meta = json_object(
-            br#"{"dependencies": ["nmlgc/script_latin", "base", "../x"], "fonts": {"A.ttf": true}}"#,
+            br#"{"dependencies": ["nmlgc/script_latin", "PookChang'e/extra", "base", "../x"], "fonts": {"A.ttf": true}}"#,
             "t",
         )
         .unwrap();
@@ -784,9 +788,25 @@ mod tests {
             d,
             [
                 ("nmlgc".into(), "script_latin".into()),
+                ("PookChang'e".into(), "extra".into()),
                 ("thpatch".into(), "base".into())
             ]
         );
         assert_eq!(p.declared_fonts(), ["A.ttf"]);
+    }
+
+    #[test]
+    fn catalog_language_dependencies() {
+        let deps = br#"{"dependencies":["PookChang'e/fonts","team/repo/lang_other","base.pack","lang_base","thpatch/lang_second"]}"#;
+        assert_eq!(
+            language_dependencies(deps).unwrap(),
+            ["lang_base", "lang_second"]
+        );
+        assert_eq!(
+            split_dependency("thpatch", "team/repo/lang_other"),
+            ("team/repo", "lang_other")
+        );
+        let error = language_dependencies(br#"{"dependencies":["thpatch/lang_%2f"]}"#).unwrap_err();
+        assert!(error.to_string().contains("thpatch/lang_%2f"));
     }
 }

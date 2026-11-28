@@ -61,6 +61,7 @@ struct CatalogPatch {
 
 fn catalog_patch(get: &impl Fn(&str) -> Result<Vec<u8>>, id: &str) -> Result<CatalogPatch> {
     let base_url = format!("{}{id}/", thpatch::SERVER);
+    // Upstream publishes both manifests even for empty patches, so a 404 means required metadata is missing.
     let raw = get(&format!("{base_url}files.js")).context("read files.js")?;
     let mut text = BTreeSet::new();
     let mut images = 0;
@@ -87,51 +88,66 @@ fn catalog_patch(get: &impl Fn(&str) -> Result<Vec<u8>>, id: &str) -> Result<Cat
 }
 
 fn server_languages_with(get: impl Fn(&str) -> Result<Vec<u8>> + Sync) -> Result<Vec<ServerLang>> {
-    let repo = thpatch::json_object(&get(&format!("{}repo.js", thpatch::SERVER))?, "repo.js")?;
-    let langs: Vec<_> = repo
+    let raw = get(&format!("{}repo.js", thpatch::SERVER)).context("read repo.js")?;
+    let repo = thpatch::json_object(&raw, "repo.js")?;
+    let langs: BTreeMap<_, _> = repo
         .get("patches")
         .and_then(serde_json::Value::as_object)
         .context("repo.js: no patches")?
         .iter()
         .filter(|(id, _)| thpatch::valid_lang(id))
+        .map(|(id, title)| (id.as_str(), title.as_str().unwrap_or("")))
         .collect();
-    let rows = std::sync::Mutex::new(BTreeMap::new());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    crate::parallel(8, || {
-        loop {
-            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some((id, title)) = langs.get(i) else {
-                break;
-            };
-            let patch = catalog_patch(&get, id).with_context(|| format!("language {id}"));
-            crate::lock(&rows).insert(id.as_str(), (title.as_str().unwrap_or(""), patch));
+    let mut patches = BTreeMap::new();
+    let mut pending: BTreeMap<_, _> = langs.keys().map(|&id| (id.to_string(), None)).collect();
+    let mut scheduled: BTreeSet<_> = pending.keys().cloned().collect();
+    while !pending.is_empty() {
+        let batch: Vec<_> = std::mem::take(&mut pending).into_iter().collect();
+        let rows = std::sync::Mutex::new(BTreeMap::new());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        crate::parallel(8, || {
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((id, required_by)) = batch.get(i) else {
+                    break;
+                };
+                let patch = catalog_patch(&get, id).with_context(|| match required_by {
+                    Some(parent) => format!("language {id} required by {parent}"),
+                    None => format!("language {id}"),
+                });
+                crate::lock(&rows).insert(id.clone(), patch);
+            }
+        });
+        let rows = rows
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, patch) in rows {
+            let patch = patch?;
+            for base in &patch.base {
+                if scheduled.insert(base.clone()) {
+                    pending.insert(base.clone(), Some(id.clone()));
+                }
+            }
+            patches.insert(id, patch);
         }
-    });
-    let rows = rows
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .into_iter()
-        .map(|(id, (title, patch))| Ok((id, (title, patch?))))
-        .collect::<Result<BTreeMap<_, _>>>()?;
+    }
     let mut out = Vec::new();
-    for (&id, &(title, ref patch)) in &rows {
-        // Base chain, nearest first; files of the whole chain count.
+    for (id, title) in langs {
+        let patch = &patches[id];
         let mut base = Vec::new();
-        let mut text = BTreeSet::new();
-        let mut images = 0;
-        let mut todo = vec![id];
-        while let Some(l) = todo.pop() {
-            if base.contains(&l) || base.len() > 8 {
-                continue;
+        let mut text: BTreeSet<_> = patch.text.iter().collect();
+        let mut images = patch.images;
+        let mut seen = BTreeSet::from([id]);
+        let mut todo: Vec<_> = patch.base.iter().rev().map(String::as_str).collect();
+        while let Some(lang) = todo.pop() {
+            if seen.insert(lang) {
+                let patch = &patches[lang];
+                text.extend(&patch.text);
+                images = images.max(patch.images);
+                todo.extend(patch.base.iter().rev().map(String::as_str));
+                base.push(lang);
             }
-            if let Some((_, p)) = rows.get(l) {
-                text.extend(&p.text);
-                images = images.max(p.images);
-                todo.extend(p.base.iter().rev().map(String::as_str));
-            }
-            base.push(l);
         }
-        base.remove(0);
         let chain_files = text.len().min(TEXT_FILES);
         if chain_files + images == 0 {
             continue;
@@ -280,26 +296,51 @@ mod tests {
                 "lang_one/files.js" => br#"{"th08/spells.js":7}"#,
                 "lang_two/files.js" => br#"{"th08/data/title.png":11}"#,
                 "lang_empty/files.js" => br#"{"th08/spells.js":null,"th07/spells.js":9}"#,
-                "lang_three/patch.js" => br#"{"dependencies":["thpatch/lang_one"]}"#,
-                "lang_three/files.js" | "lang_one/patch.js" | "lang_two/patch.js"
-                | "lang_empty/patch.js" => b"{}",
+                "lang_three/patch.js" => {
+                    br#"{"dependencies":["PookChang'e/fonts","thpatch/lang_base"]}"#
+                }
+                "lang_base/patch.js" => br#"{"dependencies":["lang_root"]}"#,
+                "lang_root/files.js" => br#"{"th08/musiccmt.js":3}"#,
+                "lang_three/files.js" | "lang_base/files.js" | "lang_root/patch.js"
+                | "lang_one/patch.js" | "lang_two/patch.js" | "lang_empty/patch.js" => b"{}",
                 _ => panic!("unexpected request for {path}"),
             }
         };
 
         for (path, replacement, reason) in [
-            ("lang_one/files.js", None, "connection reset"),
-            ("lang_two/files.js", Some("["), "files.js"),
+            (
+                "lang_one/files.js",
+                Err("connection reset"),
+                "connection reset",
+            ),
+            ("lang_two/files.js", Err("HTTP 404"), "HTTP 404"),
+            ("lang_two/files.js", Ok("["), "files.js"),
+            ("lang_empty/patch.js", Err("HTTP 404"), "HTTP 404"),
+            (
+                "lang_base/files.js",
+                Err("HTTP 404"),
+                "required by lang_three",
+            ),
+            (
+                "lang_root/patch.js",
+                Err("connection reset"),
+                "required by lang_base",
+            ),
+            ("lang_root/patch.js", Ok("["), "required by lang_base"),
             (
                 "lang_two/files.js",
-                Some(r#"{"th08/data/title.png":"invalid"}"#),
+                Ok(r#"{"th08/data/title.png":"invalid"}"#),
                 "invalid CRC",
             ),
-            ("lang_three/patch.js", None, "connection reset"),
-            ("lang_three/patch.js", Some("{"), "patch.js"),
             (
                 "lang_three/patch.js",
-                Some(r#"{"dependencies":"thpatch/lang_one"}"#),
+                Err("connection reset"),
+                "connection reset",
+            ),
+            ("lang_three/patch.js", Ok("{"), "patch.js"),
+            (
+                "lang_three/patch.js",
+                Ok(r#"{"dependencies":"thpatch/lang_one"}"#),
                 "dependencies must be an array",
             ),
         ] {
@@ -309,7 +350,7 @@ mod tests {
                     if fail && request == path {
                         return replacement
                             .map(|body| body.as_bytes().to_vec())
-                            .context("connection reset");
+                            .map_err(anyhow::Error::msg);
                     }
                     Ok(fixture(request).to_vec())
                 })
@@ -326,7 +367,7 @@ mod tests {
                 rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
                 ["lang_one", "lang_three", "lang_two"]
             );
-            assert_eq!(rows[1].base, ["lang_one"]);
+            assert_eq!(rows[1].base, ["lang_base", "lang_root"]);
             assert_eq!((rows[1].text_files, rows[1].chain_files), (0, 1));
             assert_eq!(rows[2].images, 1);
         }

@@ -31,28 +31,38 @@ fn js_err(e: JsValue) -> String {
         .unwrap_or_else(|| format!("{e:?}"))
 }
 
-async fn fetch_once(url: &str) -> Result<Vec<u8>, String> {
-    let w = web_sys::window().ok_or("no window")?;
+enum FetchError {
+    Http(u16),
+    Transport(String),
+}
+
+async fn fetch_once(url: &str) -> Result<Vec<u8>, FetchError> {
+    let transport = |e| FetchError::Transport(js_err(e));
+    let w = web_sys::window().ok_or_else(|| FetchError::Transport("no window".into()))?;
     let resp: web_sys::Response = JsFuture::from(w.fetch_with_str(url))
         .await
-        .map_err(js_err)?
+        .map_err(transport)?
         .dyn_into()
-        .map_err(js_err)?;
+        .map_err(transport)?;
     if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(FetchError::Http(resp.status()));
     }
-    let buf = JsFuture::from(resp.array_buffer().map_err(js_err)?)
+    let buf = JsFuture::from(resp.array_buffer().map_err(transport)?)
         .await
-        .map_err(js_err)?;
+        .map_err(transport)?;
     Ok(Uint8Array::new(&buf).to_vec())
 }
 
 // Two attempts for a dropped connection; an HTTP status is final.
 async fn fetch(url: String) -> Result<Vec<u8>, String> {
-    match fetch_once(&url).await {
-        Err(e) if !e.starts_with("HTTP ") => fetch_once(&url).await,
-        r => r,
-    }
+    let response = match fetch_once(&url).await {
+        Err(FetchError::Transport(_)) => fetch_once(&url).await,
+        response => response,
+    };
+    response.map_err(|e| match e {
+        FetchError::Http(status) => format!("HTTP {status}"),
+        FetchError::Transport(message) => message,
+    })
 }
 
 // Fetches `urls`, `PARALLEL` at a time, into the client's responses; `done` counts finished requests.
