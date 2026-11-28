@@ -195,9 +195,10 @@ fn touch_shapes(scene: &mut Scene, v: &TouchView, lang: Lang, measure: &dyn Meas
         } else {
             let [x, y] = centre;
             let [u, v] = finger;
-            let len = (u - x).hypot(v - y);
+            let (dx, dy) = (u - x, v - y);
+            let len = (dx * dx + dy * dy).sqrt();
             if len > 0.0 {
-                let (dx, dy) = ((y - v) / len, (u - x) / len);
+                let (dx, dy) = (-dy / len, dx / len);
                 scene.polygon(
                     Polygon::Quad([
                         [x + dx, y + dy],

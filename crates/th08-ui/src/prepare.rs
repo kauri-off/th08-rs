@@ -384,7 +384,7 @@ impl Convex {
             let [x, y] = points[i];
             let [u, v] = points[(i + 1) % len];
             let (dx, dy) = (u - x, v - y);
-            let length = dx.hypot(dy);
+            let length = (dx * dx + dy * dy).sqrt();
             if !length.is_finite() || length == 0.0 {
                 return None;
             }
