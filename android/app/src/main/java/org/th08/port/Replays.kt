@@ -181,7 +181,9 @@ fun ReplaysScreen(rows: List<Setting>, act: LauncherActions) {
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(r.file)
-                    if (r.error == null) {
+                    if (r.error != null) {
+                        Text(r.error)
+                    } else {
                         Text(str(R.string.replays_player, r.name.ifEmpty { "—" }))
                         Text(str(R.string.replays_slowdown, r.slowdown))
                     }

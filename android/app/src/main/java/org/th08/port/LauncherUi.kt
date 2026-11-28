@@ -63,6 +63,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -636,30 +637,35 @@ private fun SettingsScreen(
     edit: (Setting) -> Unit,
 ) {
     val shown = cats.firstOrNull { it.id == cat } ?: if (wide) cats.first() else null
+    val sections = rememberLazyListState()
+    val detail = key(shown?.id) { rememberLazyListState() }
     if (wide) {
         Row(Modifier.fillMaxSize()) {
-            CategoryList(cats, shown?.id, chevron = false, Modifier.weight(1f).fillMaxHeight(), select)
+            CategoryList(cats, sections, shown?.id, chevron = false, Modifier.weight(1f).fillMaxHeight(), select)
             VerticalDivider()
             Box(Modifier.weight(2f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
-                shown?.let { key(it.id) { CategoryPage(it, data, act, showInfo, toggleDev, edit, Modifier.widthIn(max = 600.dp).fillMaxSize()) } }
+                shown?.let { CategoryPage(it, detail, data, act, showInfo, toggleDev, edit, Modifier.widthIn(max = 600.dp).fillMaxSize()) }
             }
         }
     } else if (shown == null) {
-        CategoryList(cats, null, chevron = true, Modifier.fillMaxSize(), select)
+        CategoryList(cats, sections, null, chevron = true, Modifier.fillMaxSize(), select)
     } else {
-        CategoryPage(shown, data, act, showInfo, toggleDev, edit, Modifier.fillMaxSize())
+        CategoryPage(shown, detail, data, act, showInfo, toggleDev, edit, Modifier.fillMaxSize())
     }
 }
 
 @Composable
-private fun CategoryList(cats: List<Category>, selected: String?, chevron: Boolean, modifier: Modifier, select: (String) -> Unit) {
+private fun CategoryList(cats: List<Category>, state: LazyListState, selected: String?, chevron: Boolean, modifier: Modifier, select: (String) -> Unit) {
     val c = MaterialTheme.colorScheme
-    LazyColumn(modifier, contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    LazyColumn(modifier, state = state, contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         items(cats, key = { it.id }) { cat ->
             val on = cat.id == selected
+            val action = { select(cat.id) }
+            val input = if (chevron) Modifier.clickable(onClick = action)
+                else Modifier.selectable(selected = on, onClick = action)
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(if (on) c.secondaryContainer else Color.Transparent)
-                    .clickable { select(cat.id) }.heightIn(min = 64.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                    .then(input).heightIn(min = 64.dp).padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
@@ -673,9 +679,9 @@ private fun CategoryList(cats: List<Category>, selected: String?, chevron: Boole
 }
 
 @Composable
-private fun CategoryPage(cat: Category, data: GameData, act: LauncherActions, showInfo: (String, String) -> Unit, toggleDev: () -> Unit, edit: (Setting) -> Unit, modifier: Modifier) {
+private fun CategoryPage(cat: Category, state: LazyListState, data: GameData, act: LauncherActions, showInfo: (String, String) -> Unit, toggleDev: () -> Unit, edit: (Setting) -> Unit, modifier: Modifier) {
     val lang = LocalLang.current
-    LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    LazyColumn(modifier, state = state, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (cat.id == SEC_DEV) {
             item("dev_note") {
                 Text(str(R.string.developer_summary), style = MaterialTheme.typography.bodyMedium,

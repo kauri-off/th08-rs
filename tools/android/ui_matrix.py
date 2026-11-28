@@ -471,7 +471,8 @@ def ensure_rotation(ui, emu, c):
         time.sleep(1.5)
         emu.sh(f"wm user-rotation lock {want}")
         time.sleep(2.5)
-    ui.problem("driver error", "could not set the orientation")
+    if is_land(ui) != c["land"]:
+        raise RuntimeError(f"could not set the orientation (landscape={c['land']})")
 
 
 def close_dialog(ui, label):
@@ -854,16 +855,19 @@ def walk_plain(ui, emu, c):
 
 
 def rotate(ui, emu, c, name, keep):
-    emu.sh("wm user-rotation lock %d" % (0 if c["land"] else 1))
-    time.sleep(2.5)
+    rotated = c | {"land": not c["land"]}
+    emu.sh(f"wm user-rotation lock {int(rotated['land'])}")
+    ensure_rotation(ui, emu, rotated)
     xmin, ui.xmin = ui.xmin, 0
-    s = ui.dump()
-    ui.shot(f"{name}_rotated", s)
-    if s.find(keep) is None:
-        ui.problem("state lost on rotation", f"{name}: '{keep}' gone")
-    emu.sh("wm user-rotation lock %d" % (1 if c["land"] else 0))
-    time.sleep(2.5)
-    ui.xmin = xmin
+    try:
+        s = ui.dump()
+        ui.shot(f"{name}_rotated", s)
+        if s.find(keep) is None:
+            ui.problem("state lost on rotation", f"{name}: '{keep}' gone")
+    finally:
+        ui.xmin = xmin
+        emu.sh(f"wm user-rotation lock {int(c['land'])}")
+        ensure_rotation(ui, emu, c)
 
 
 def sheet(shots, out, title):
@@ -908,8 +912,8 @@ def run_combo(emu, tmp, d, c, sc):
     install_fx(emu, tmp, c, plain=True)
     launch(emu)
     ui = Ui(emu, d, c)
-    ensure_rotation(ui, emu, c)
     try:
+        ensure_rotation(ui, emu, c)
         walk_plain(ui, emu, c)
         emu.sh(f"am force-stop {PKG}")
         install_fx(emu, tmp, c)
