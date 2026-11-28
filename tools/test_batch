@@ -63,9 +63,11 @@ expect_exit 1 env TEST_SESSION_FAIL=alpha tools/batch_job run failed-replay
 mv replays/ref500/beta/trace.txt.xz replays/ref500/beta/trace.saved
 expect_exit 1 tools/batch_job run missing-replay
 mv replays/ref500/beta/trace.saved replays/ref500/beta/trace.txt.xz
-tools/batch_job run clean "$head"
+tools/batch_job clean
 cmp tools/batch/ref500.identical target/batch_clean/ref500/expected.txt
 tools/release_gate
+: > devdata/batch_due
+[[ $(tools/batch_job train) == "batch train: 0 due commit(s), runs at 3 (or --now)" ]]
 cp devdata/batch_results saved-results
 printf '\n' >> tools/batch/ref500.identical
 TEST_BUILD_CHANGE=restore tools/batch_job run initially-dirty

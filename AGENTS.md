@@ -33,33 +33,18 @@ Android checks run on an emulator (`adb -s emulator-NNNN`).
 Wine (Windows builds, the original exe) runs only through `tools/wine_headless <cmd>` with a throwaway
 `WINEPREFIX`: plain `wine` opens windows (prefix setup, Mono / Gecko prompts, the program) on the user's desktop.
 
-## Worktrees and heavy runs (the maintainer's machine)
+## Worktrees and checks
 
-This section is the setup of the maintainer's machine, which its AI agents follow. An outside contributor runs the
-same checks directly, without the queue: [CONTRIBUTING.md](CONTRIBUTING.md#checks); tools: [tools/README.md](tools/README.md).
+Run the project checks from [CONTRIBUTING.md](CONTRIBUTING.md#checks). The tool list is in
+[tools/README.md](tools/README.md).
 
-- `target/` holds only output that a rebuild recreates; `cargo clean` must never lose anything. Local state that tools
-  keep (arch_check reference and config, agent task log) lives in the gitignored `devdata/`; the Android debug key in
-  `~/.local/share/th08-dev/`.
-
-- Every git worktree builds in its own `target/`; never link or share target dirs between worktrees.
-- Heavy runs (arch_check, cargo tests with game data, the emulator, replay batches) go through the job queue:
-  `tools/q submit --kind check|test|emu|full|batch --label NAME -C DIR -- CMD…`, then `tools/q wait ID` in the
-  foreground until it ends (exit 75 = not done yet; 76 = stalled: no output and ~no CPU for 10 min, not killed —
-  look at the printed threads, `tools/q kill ID` stops it). From a worktree, use the main checkout's `tools/q` so all
-  jobs share one queue. Never take `target/.agents.lock` by hand. emu jobs (two at once: boot with `-port $QEMU_PORT`, the job env selects the AVD) get the emulator restored to a snapshot
-  afterwards (rotation, wm size / density too); `q ls` warns when a job's scratch dir passes 3 GB.
-- `tools/check_level` says which check a change needs: `light` (build, clippy, unit tests; no arch_check),
-  `full` (arch_check: a game crate, th08-render / -tools, `specs/data/` or the settings changed) or `batch` (plus the
-  replay batch: core logic, build flags, toolchain or th08-core / -formats / -out's dependency tree); a `pixels:` line
-  for th08-render changes names the hirescmp check (arch_check does not compare pixels). A `batch-due:` line
-  (dependencies outside that tree): after committing, `tools/batch_job due COMMIT`; `tools/batch_job train` runs one
-  batch for ≥ 3 due commits and bisects on FAIL; `tools/release_gate` before a release. Recipes: CONTRIBUTING
-  "Changing game logic / the renderer".
-
-- Agent branches land without the maintainer re-running checks: the agent commits on its `t3/…` branch, runs
-  `git rebase master`, then `tools/check NAME` in its worktree (the check_level check as one q job, exit 75 = still
-  running → `tools/check --wait ID`; on PASS a stamp `devdata/checks/<tree>.pass` in the main checkout). The
-  maintainer runs `tools/land BRANCH` in the main checkout: fast-forward when the stamp covers the branch's tree,
-  else rebase + `tools/check` + fast-forward; it removes the worktree and branch and never pushes. A batch-level
-  branch is appended to `devdata/batch_due`. `tools/merge_wt` stays for agents without git.
+- Each worktree uses its own `target/`. Keep local state, including reference paths and developer notes, in
+  the gitignored `devdata/` directory.
+- `tools/check_level` determines which check a change needs. `light` runs build checks and unit tests.
+  `full` adds the architecture check. `batch` also requires the replay batch for release. Follow any `pixels:`
+  or `emu:` requirement. For a `batch-due:` change, record the commit with `tools/batch_job due COMMIT`.
+  `tools/batch_job train` runs the batch once three commits are due and bisects on failure. Run
+  `tools/release_gate` before a release.
+- `tools/check NAME` checks the committed tree and records a passing stamp in `devdata/checks/` in the main
+  checkout. For a change requiring the emulator, select its port with `QEMU_PORT`. `tools/land BRANCH`
+  in the main checkout uses the stamp to fast-forward a branch or runs the required checks after rebase.

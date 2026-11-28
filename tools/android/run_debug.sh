@@ -7,7 +7,7 @@ cd "$(dirname "$0")/../.."
 SDK=${ANDROID_SDK:-$HOME/.local/share/android-sdk/Sdk}
 PKG=org.th08.port.debug
 OUT=target/android
-EMU_PORT=${EMU_PORT:-5584}
+EMU_PORT=${EMU_PORT:-${QEMU_PORT:-5584}}
 EMU_SERIAL=emulator-$EMU_PORT
 export TH08_ANDROID_PROFILE=${TH08_ANDROID_PROFILE:-release}
 TARGETS=${TARGETS:-aarch64 x86_64}

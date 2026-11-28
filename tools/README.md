@@ -27,14 +27,13 @@ machine only (systemd user session, local replay sets in `packaging/local/local.
 | `batch_run SET OUT` | data + replay sets | one replay set (`$TH08_EXT_REPLAYS/SET`) against `batch/SET.identical` |
 | `android/cargo_android.sh` | all | `libth08.so` per ABI with the NDK (used by the Gradle build) |
 | `android/run_debug.sh` | all | debug APK on an emulator: build, install, run, screenshot |
-| `android/menu_check` | data | in-game menu on an emulator with real touch, egui and Slint: one tap and nothing after it must present its screen (card, Settings, tab, back, confirm, resume); `tools/check` runs it as a q emu job for UI paths |
+| `android/menu_check` | data | in-game menu on an emulator with real touch, egui and Slint: one tap must present its screen (card, Settings, tab, back, confirm, resume); `tools/check` runs it for UI changes |
 | `android/ui_matrix.py` | all | Android launcher on an emulator with real gestures across orientation, language, theme, font scale and cut-out; reachability, value-guard and layout checks, contact sheets (`--port`, default `$QEMU_PORT`) |
 | `android/build_apk.sh` | all | convenience wrapper; `cargo xtask dist --target android-apk` is the supported way |
-| `q` | maintainer | job queue for heavy runs on one machine (systemd user units, weighted slots); stall watchdog (`wait` exit 76, `kill ID`), two emulator slots (`QEMU_PORT`, own AVD per slot), emulator snapshot around emu jobs, scratch quota warning; `q selftest` |
 | `private_sessions [NAME]` | maintainer | prints where the maintainer's two human sessions are (`TH08_PRIVATE_SESSIONS`, else `devdata/sessions` of the main checkout); exit 1 when absent |
-| `arch_job NAME` | maintainer | `arch_check run devdata/arch_ref` as a `q` job |
-| `batch_job NAME` | maintainer | the replay batch (sets `ref500`, `ref_b2`) as a `q` job; `due` / `train [--now]`: the batch train for batch-due commits (bisects on FAIL) |
-| `check NAME` | maintainer | runs the `check_level` check of a worktree's committed HEAD as a `q` job; on PASS writes a stamp in `devdata/checks/` |
+| `arch_job NAME` | maintainer | run `arch_check` against the main checkout's reference |
+| `batch_job NAME` | maintainer | run the replay batch (sets `ref500`, `ref_b2`); `due` / `train [--now]`: the batch train for batch-due commits (bisects on FAIL) |
+| `check NAME` | maintainer | runs the `check_level` check of a worktree's committed HEAD; on PASS writes a stamp in `devdata/checks/` |
 | `land BRANCH` | maintainer | lands an agent branch on master: fast-forward with a pass stamp, else rebase, `check`, fast-forward; removes the worktree; `--setup` registers the merge drivers of `.gitattributes`, `--selftest` |
 | `release_gate` | maintainer | refuses a release while batch-due commits wait or no passing batch covers HEAD |
 | `merge_wt WT NAME` | maintainer | applies an agent worktree's changes to this checkout and removes the worktree |

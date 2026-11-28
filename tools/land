@@ -1,7 +1,7 @@
 #!/bin/bash
 # usage: tools/land BRANCH — lands an agent branch on master in this (main) checkout: fast-forward when it is based on
 #   master and its tree has a tools/check pass stamp at the level tools/check_level names; otherwise rebase it onto
-#   master in its worktree (stops on a conflict), run tools/check there (q job, waits) and fast-forward on PASS. Then
+#   master in its worktree (stops on a conflict), run tools/check there and fast-forward on PASS. Then
 #   removes the worktree and branch and prints the landed commits; a batch-level branch is appended to devdata/batch_due.
 #   Never pushes.  tools/land --setup: register the merge drivers of .gitattributes in the repo config (land does too).
 #   tools/land --selftest: ff, rebase, conflict, stale stamp and font driver cases in a throwaway repo.
@@ -32,7 +32,7 @@ stamp_ok() {
   [[ -f $f ]] || { echo "tools/land: no pass stamp for tree ${tree:0:12} (needs $need)"; return 1; }
   lv=$(sed -n 's/^level: //p' "$f")
   (( $(rank "$lv") >= $(rank "$need") )) || { echo "tools/land: stamp of tree ${tree:0:12} is $lv, needs $need"; return 1; }
-  if grep -q '^emu:' <<< "$requirements" && ! grep -qE '^emu: [0-9]{8}-[0-9]{6}-[a-f0-9]{4}$' "$f"; then
+  if grep -q '^emu:' <<< "$requirements" && ! grep -qE '^emu: (direct|[0-9]{8}-[0-9]{6}-[a-f0-9]{4})$' "$f"; then
     echo "tools/land: stamp of tree ${tree:0:12} has no emulator result"; return 1
   fi
   LEVEL=$lv
@@ -87,7 +87,7 @@ land() {
       [[ -z $status ]] || die "$wt has uncommitted or untracked files after rebase"
       stamp_ok "$br" "$wt" > /dev/null && continue
     fi
-    (cd "$wt" && tools/check --block "${br##*/}") || die "check failed; nothing landed"
+    (cd "$wt" && "${TH08_LAND_CHECK:-tools/check}" --block "${br##*/}") || die "check failed; nothing landed"
   done
   die "master kept moving; run tools/land $br again"
 }

@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: tools/android/menu_check [OUT_DIR] — the in-game menu on an emulator with real touch on egui and Slint: each tap, with nothing sent after it, must present its screen. Run as a q emu job.
+# usage: tools/android/menu_check [OUT_DIR] — verify single-tap menu transitions on an emulator.
 # Needs the game files (TH08_DIR, else TH08_GAME_SRC in packaging/local/local.env); without them it skips (exit 0; TH08_REQUIRE_DATA=1: exit 1). PROBE=1: screenshots only.
 set -u
 cd "$(dirname "$0")/../.." || exit 1
@@ -10,7 +10,7 @@ if [[ -z $SRC || ! -e $SRC ]]; then
   [[ ${TH08_REQUIRE_DATA:-} == 1 ]] && exit 1
   exit 0
 fi
-: "${QEMU_PORT:?run as a q emu job}"
+: "${QEMU_PORT:?set QEMU_PORT to the emulator console port}"
 D=${1:-target/android/menu_check}
 mkdir -p "$D" target/android || exit 1
 exec {lock}>target/android/menu_check.lock || exit 1
