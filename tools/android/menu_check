@@ -71,9 +71,14 @@ for config in "${configs[@]}"; do
     $A shell run-as $PKG sh -c "'i=0; while [ \$i -lt 120 ]; do printf \"$flags\\n\" > files/launch.cfg; i=\$((i+1)); sleep 0.05; done'" &
     sleep 1
   fi
-  $A shell input tap 907 2011; sleep 22
+  $A shell input tap 907 2011 || exit 1
   if [[ ${SCENE_SCROLL:-} == 1 ]]; then
-    expect_input 'menu-open cold ui=scene' gamepad keyevent KEYCODE_BUTTON_SELECT || exit 1
+    for i in {1..240}; do
+      grep -Eq 'scene [01] -> 2' "$log" && break
+      sleep 0.5
+    done
+    grep -Eq 'scene [01] -> 2' "$log" || { echo 'FAIL: game did not reach a stage before the scroll probe'; exit 1; }
+    expect_input 'menu-open cold ui=scene' keyboard keyevent KEYCODE_F1 || exit 1
     $A shell input keyboard keyevent KEYCODE_DPAD_DOWN KEYCODE_DPAD_DOWN
     expect_input 'card>settings ui=scene' keyboard keyevent KEYCODE_ENTER || exit 1
     expect_input 'tab ui=scene' keyboard keyevent KEYCODE_E || exit 1
@@ -112,6 +117,7 @@ for config in "${configs[@]}"; do
     echo "Scene Settings emulator drag PASS ($D/offsets.txt)"
     exit 0
   fi
+  sleep 22
   # Through the title and select screens before the attract demo starts: the demo's card has no Retry.
   for i in {1..7}; do $A shell input tap 2239 803; sleep 1.8; done
   sleep 8
