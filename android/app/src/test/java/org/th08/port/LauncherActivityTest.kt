@@ -17,6 +17,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -83,7 +84,7 @@ class LauncherActivityTest {
                     act.reset()
                     assertEquals("31", volume.value)
                     assertEquals("31", PortCfg.read(cfg)["volume_master"])
-                    saveTransfers.restore {
+                    saveTransfers.restore(ViewModelProvider(act)[ReplayLibrary::class.java]) {
                         temp.writeText("update_check = off\nvolume_master = 73\nlanguage = ja\n")
                         entered.countDown()
                         check(release.await(10, TimeUnit.SECONDS))
@@ -139,44 +140,109 @@ class LauncherActivityTest {
                 val result = Intent().setData(Uri.fromFile(target))
                 assertTrue(act.activityResultRegistry.dispatchResult(request, Activity.RESULT_OK, result))
             }
-            awaitPublication { target.isFile && target.readText() == source.readText() }
+            awaitPublication { library.state.message != null }
+            assertFalse(library.state.message, library.state.failed)
+            assertEquals(source.readText(), target.readText())
         }
     }
 
     @Test
-    fun reportsPickerResultDuringMutationWithoutTouchingDestination() {
+    fun pickerAndRestoreReservationsApplyAcrossLauncherInstances() {
         File(dir, "port.cfg").writeText("update_check = off\n")
         val source = File(dir, "fixture.rpy").apply { writeText("original replay bytes") }
-        val target = File(dir, "exported.rpy").apply { writeText("existing destination") }
-        val release = CountDownLatch(1)
         ActivityScenario.launch(LauncherActivity::class.java).use { scenario ->
             compose.waitForIdle()
             val library = loadReplay(scenario, source)
+            val replay = checkNotNull(library.state.items).single()
+            val other = Robolectric.buildActivity(LauncherActivity::class.java).setup()
             try {
+                compose.waitForIdle()
                 scenario.onActivity { act ->
-                    val replay = checkNotNull(library.state.items).single()
+                    val peer = other.get()
                     act.replayExport(replay)
-                    val request = shadowOf(act).nextStartedActivityForResult.requestCode
-                    assertEquals(Intent.ACTION_CREATE_DOCUMENT, shadowOf(act).nextStartedActivity.action)
-                    library.mutate {
-                        check(release.await(10, TimeUnit.SECONDS))
-                        "mutation finished" to false
-                    }
-                    val result = Intent().setData(Uri.fromFile(target))
-                    assertTrue(act.activityResultRegistry.dispatchResult(request, Activity.RESULT_OK, result))
-                    act.replayWatch(replay)
-                    assertNull(shadowOf(act).nextStartedActivity)
-                    assertEquals(act.getString(R.string.replays_export_conflict), library.state.message)
-                    assertTrue(library.state.failed)
+                    val export = shadowOf(act).nextStartedActivityForResult
+                    assertEquals(Intent.ACTION_CREATE_DOCUMENT, export.intent.action)
+                    peer.saveImport(true)
+                    peer.replayImport()
+                    assertNull(shadowOf(peer).nextStartedActivityForResult)
+
+                    assertTrue(act.activityResultRegistry.dispatchResult(export.requestCode, Activity.RESULT_CANCELED, null))
+                    peer.replayImport()
+                    val import = shadowOf(peer).nextStartedActivityForResult
+                    assertEquals(Intent.ACTION_OPEN_DOCUMENT, import.intent.action)
+                    act.saveImport(true)
+                    assertNull(shadowOf(act).nextStartedActivityForResult)
+
+                    assertTrue(peer.activityResultRegistry.dispatchResult(import.requestCode, Activity.RESULT_CANCELED, null))
+                    act.saveImport(false)
+                    val restore = shadowOf(act).nextStartedActivityForResult
+                    assertEquals(Intent.ACTION_OPEN_DOCUMENT, restore.intent.action)
+                    peer.replayImport()
+                    assertNull(shadowOf(peer).nextStartedActivityForResult)
+                    assertTrue(act.activityResultRegistry.dispatchResult(restore.requestCode, Activity.RESULT_CANCELED, null))
                 }
             } finally {
-                release.countDown()
+                other.pause().stop().destroy()
             }
-            awaitPublication { !library.mutating }
+        }
+    }
+
+    @Test
+    fun equalMetadataRefreshInvalidatesOldCardAndLateExportResult() {
+        File(dir, "port.cfg").writeText("update_check = off\n")
+        val source = File(dir, "fixture.rpy").apply { writeText("original replay bytes") }
+        val target = File(dir, "exported.rpy").apply { writeText("existing destination") }
+        var request = 0
+        ActivityScenario.launch(LauncherActivity::class.java).use { scenario ->
+            compose.waitForIdle()
+            val library = loadReplay(scenario, source)
+            val replay = checkNotNull(library.state.items).single()
             scenario.onActivity { act ->
-                assertEquals(act.getString(R.string.replays_export_conflict),
-                    ViewModelProvider(act)[ReplayLibrary::class.java].state.message)
+                act.replayExport(replay)
+                request = shadowOf(act).nextStartedActivityForResult.requestCode
+                library.refresh()
             }
+            awaitPublication { !library.state.busy }
+            scenario.onActivity { act ->
+                val refreshed = checkNotNull(library.state.items).single()
+                assertEquals(replay, refreshed)
+                assertTrue(library.isCurrent(refreshed))
+                assertFalse(library.isCurrent(replay))
+                val result = Intent().setData(Uri.fromFile(target))
+                assertTrue(act.activityResultRegistry.dispatchResult(request, Activity.RESULT_OK, result))
+                assertEquals(act.getString(R.string.replays_export_conflict), library.state.message)
+                assertTrue(library.state.failed)
+                act.replayExport(replay)
+                assertNull(shadowOf(act).nextStartedActivityForResult)
+            }
+            assertEquals("existing destination", target.readText())
+        }
+    }
+
+    @Test
+    fun replacingFileWhilePickerIsOpenLeavesExistingDestinationAlone() {
+        File(dir, "port.cfg").writeText("update_check = off\n")
+        val source = File(dir, "fixture.rpy").apply { writeText("original replay") }
+        val target = File(dir, "exported.rpy").apply { writeText("existing destination") }
+        ActivityScenario.launch(LauncherActivity::class.java).use { scenario ->
+            compose.waitForIdle()
+            val library = loadReplay(scenario, source)
+            scenario.onActivity { act ->
+                act.replayExport(checkNotNull(library.state.items).single())
+                val picker = shadowOf(act).nextStartedActivityForResult
+                assertEquals(Intent.ACTION_CREATE_DOCUMENT, picker.intent.action)
+                val replacement = File(dir, "replacement.rpy").apply {
+                    writeText("replaced replay")
+                    assertEquals(source.length(), length())
+                    assertTrue(setLastModified(source.lastModified()))
+                }
+                assertEquals(source.lastModified(), replacement.lastModified())
+                assertTrue(replacement.renameTo(source))
+                val result = Intent().setData(Uri.fromFile(target))
+                assertTrue(act.activityResultRegistry.dispatchResult(picker.requestCode, Activity.RESULT_OK, result))
+            }
+            awaitPublication { library.state.message != null }
+            assertTrue(library.state.failed)
             assertEquals("existing destination", target.readText())
         }
     }

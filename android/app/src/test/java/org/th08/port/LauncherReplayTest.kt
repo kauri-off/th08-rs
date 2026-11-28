@@ -14,6 +14,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -88,6 +89,35 @@ class LauncherReplayTest {
         menus[menus.fetchSemanticsNodes().lastIndex].performClick()
         compose.onNodeWithText(resources.getString(R.string.last_failed_details)).performClick()
         compose.onNodeWithText("bad magic").assertIsDisplayed()
+    }
+
+    @Test
+    fun runningReplayMutationKeepsReservationThroughPublication() {
+        val work = ArrayDeque<() -> Unit>()
+        val publications = ArrayDeque<() -> Unit>()
+        val transfers = SaveTransfers({ work.add(it) }, { publications.add(it) })
+        val first = Any()
+        val second = Any()
+        var finished = false
+
+        assertTrue(transfers.beginReplay(first))
+        assertFalse(transfers.runReplay(second, true, { error("unexpected job") }) { _, _ -> })
+        assertTrue(transfers.runReplay(first, true, { "deleted" to false }) { _, _ -> finished = true })
+        transfers.cancelReplay(first)
+        assertFalse(transfers.beginRestore(true, second))
+        work.removeFirst()()
+        assertFalse(transfers.beginReplay(second))
+        assertFalse(finished)
+        assertEquals(0, transfers.replayCommit)
+
+        publications.removeFirst()()
+        assertTrue(finished)
+        assertEquals(1, transfers.replayCommit)
+        assertTrue(transfers.beginRestore(true, second))
+        transfers.cancelRestore(first)
+        assertFalse(transfers.beginReplay(first))
+        transfers.cancelRestore(second)
+        assertTrue(transfers.beginReplay(first))
     }
 
     private fun awaitPublication(condition: () -> Boolean) {

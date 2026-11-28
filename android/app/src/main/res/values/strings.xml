@@ -127,7 +127,7 @@
   <string name="replays_import_failed">%1$s not imported: %2$s</string>
   <string name="replays_exported">Replay exported</string>
   <string name="replays_export_failed">Export failed: %s</string>
-  <string name="replays_export_conflict">Export failed because another replay or save transfer was in progress. The destination may be empty. Try exporting again.</string>
+  <string name="replays_export_conflict">The selected replay is no longer available for export. The destination may be empty. Select the replay and try again.</string>
   <string name="replays_deleted">%s deleted</string>
   <string name="stats_title">Stats</string>
   <string name="stats_open">Play statistics and score.dat</string>

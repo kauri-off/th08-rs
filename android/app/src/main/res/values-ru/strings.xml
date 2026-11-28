@@ -124,7 +124,7 @@
   <string name="replays_import_failed">%1$s не импортирован: %2$s</string>
   <string name="replays_exported">Реплей экспортирован</string>
   <string name="replays_export_failed">Экспорт не удался: %s</string>
-  <string name="replays_export_conflict">Не удалось экспортировать файл: выполнялась другая операция с повторами или сохранениями. Файл назначения может быть пустым. Попробуйте снова.</string>
+  <string name="replays_export_conflict">Выбранный повтор больше недоступен для экспорта. Файл назначения может быть пустым. Выберите повтор и попробуйте снова.</string>
   <string name="replays_deleted">%s удалён</string>
   <string name="stats_title">Статистика</string>
   <string name="stats_open">Статистика игры и score.dat</string>

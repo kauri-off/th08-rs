@@ -50,6 +50,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,6 +65,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.nio.file.Files
 import java.text.NumberFormat
 
 object Replays {
@@ -101,13 +106,21 @@ data class ReplayState(
     val message: String? = null,
     val failed: Boolean = false,
     val listError: String? = null,
-    val exportPending: Boolean = false,
+    val listRevision: Int = 0,
+    val transferInProgress: Boolean = false,
 ) {
-    val canUseCards get() = !busy && !exportPending && listError == null
-    val canImport get() = !busy && !exportPending
+    val canUseCards get() = !busy && !transferInProgress && listError == null
+    val canImport get() = !busy && !transferInProgress
 }
 
 internal class ReplayLibrary : ViewModel() {
+    private sealed interface Picker {
+        data object Import : Picker
+        data class Export(val item: ReplayItem, val revision: Int, val stamp: Map<String, Any>) : Picker
+    }
+
+    private var picker: Picker? = null
+    private var listedVersion = saveTransfers.replayVersion
     var state by mutableStateOf(ReplayState())
         private set
     var mutating by mutableStateOf(false)
@@ -116,7 +129,7 @@ internal class ReplayLibrary : ViewModel() {
     private var loading = false
     private var revision = 0
     private var pending = false
-    private var messageRevision = 0
+    private var cleared = false
     private var read: (Boolean) -> List<ReplayItem> = { emptyList() }
 
     fun source(source: (Boolean) -> List<ReplayItem>) {
@@ -142,26 +155,97 @@ internal class ReplayLibrary : ViewModel() {
         pump()
     }
 
-    fun isCurrent(item: ReplayItem) =
-        !paused && !pending && state.canUseCards && state.items.orEmpty().any { it === item }
+    fun resume() {
+        if (picker == null) refresh()
+    }
 
-    fun mutate(job: () -> Pair<String?, Boolean>) {
-        if (mutating || paused) return
-        mutating = true
-        val messageAtStart = messageRevision
-        state = state.copy(busy = true, message = null, failed = false)
-        viewModelScope.launch {
-            val (message, failed) = withContext(Dispatchers.IO) {
-                runCatching(job).getOrElse { (it.message ?: it.toString()) to true }
-            }
-            mutating = false
-            if (messageRevision == messageAtStart) state = state.copy(message = message, failed = failed)
-            refresh()
+    fun isCurrent(item: ReplayItem) =
+        !paused && !pending && state.canUseCards && listedVersion == saveTransfers.replayVersion &&
+            state.items.orEmpty().any { it === item }
+
+    fun beginImport(): Boolean {
+        if (state.busy || !saveTransfers.beginReplay(this)) return false
+        picker = Picker.Import
+        return true
+    }
+
+    fun beginExport(item: ReplayItem): Boolean {
+        if (!isCurrent(item) || !saveTransfers.beginReplay(this)) return false
+        val stamp = runCatching { exportStamp(item) }.getOrElse {
+            saveTransfers.cancelReplay(this)
+            failure(it.message ?: it.toString())
+            return false
+        }
+        picker = Picker.Export(item, revision, stamp)
+        return true
+    }
+
+    fun cancelPicker() {
+        if (picker == null) return
+        picker = null
+        saveTransfers.cancelReplay(this)
+        refresh()
+    }
+
+    fun finishImport(selected: Boolean, job: () -> Pair<String?, Boolean>) {
+        if (picker != Picker.Import) return
+        if (!selected) cancelPicker()
+        else {
+            picker = null
+            runTransfer(changesLibrary = true, job)
         }
     }
 
+    fun finishExport(conflict: String, job: ((FileInputStream) -> Pair<String?, Boolean>)?) {
+        val export = picker as? Picker.Export
+        if (export == null) {
+            if (job != null) failure(conflict)
+            return
+        }
+        if (job == null || export.revision != revision || !isCurrent(export.item)) {
+            cancelPicker()
+            if (job != null) failure(conflict)
+            return
+        }
+        picker = null
+        val started = runTransfer(changesLibrary = false) {
+            val input = runCatching { FileInputStream(export.item.path) }.getOrNull()
+                ?: return@runTransfer conflict to true
+            input.use {
+                val current = runCatching { exportStamp(export.item) }.getOrNull()
+                if (current == export.stamp) job(it) else conflict to true
+            }
+        }
+        if (!started) failure(conflict)
+    }
+
+    private fun exportStamp(item: ReplayItem): Map<String, Any> =
+        Files.readAttributes(File(item.path).toPath(), "unix:dev,ino,size,lastModifiedTime,ctime")
+
+    fun delete(item: ReplayItem, job: () -> Pair<String?, Boolean>) {
+        if (isCurrent(item) && saveTransfers.beginReplay(this)) runTransfer(changesLibrary = true, job)
+    }
+
+    private fun runTransfer(changesLibrary: Boolean, job: () -> Pair<String?, Boolean>): Boolean {
+        val started = saveTransfers.runReplay(this, changesLibrary, job) { message, failed ->
+            mutating = false
+            state = state.copy(message = message, failed = failed)
+            if (!cleared) refresh()
+        }
+        if (started) {
+            mutating = true
+            state = state.copy(busy = true, message = null, failed = false)
+        }
+        return started
+    }
+
+    override fun onCleared() {
+        cleared = true
+        saveTransfers.cancelRestore(this)
+        saveTransfers.cancelReplay(this)
+    }
+
     fun failure(message: String) {
-        messageRevision++
         state = state.copy(message = message, failed = true)
     }
 
@@ -173,12 +257,15 @@ internal class ReplayLibrary : ViewModel() {
             while (!paused && !mutating && pending) {
                 pending = false
                 val requested = revision
+                val version = saveTransfers.replayVersion
                 val byScore = state.byScore
                 val source = read
                 val list = withContext(Dispatchers.IO) { runCatching { source(byScore) } }
-                if (requested == revision && !paused && !mutating) {
+                if (requested == revision && version == saveTransfers.replayVersion && !paused && !mutating) {
+                    listedVersion = version
                     state = state.copy(
                         items = list.getOrNull() ?: state.items,
+                        listRevision = requested,
                         listError = list.exceptionOrNull()?.let { it.message ?: it.toString() },
                     )
                 }
@@ -237,7 +324,7 @@ fun ReplaysActions(act: LauncherActions) {
 @Composable
 fun ReplaysScreen(rows: List<Setting>, act: LauncherActions) {
     val st = LocalReplays.current
-    var confirm by remember { mutableStateOf<ReplayItem?>(null) }
+    var confirm by remember { mutableStateOf<ReplayItem?>(null, referentialEqualityPolicy()) }
     var details by remember { mutableStateOf<ReplayItem?>(null) }
     val items = st.items.orEmpty()
     if (st.items != null && items.isEmpty() && !st.busy && st.message == null && st.listError == null) {
@@ -265,7 +352,9 @@ fun ReplaysScreen(rows: List<Setting>, act: LauncherActions) {
                     item(key = "list_error") { Text(message, color = MaterialTheme.colorScheme.error) }
                 }
                 items(items, key = { it.file }) { r ->
-                    ReplayCard(r, rows, act, inline, details = { details = r }, delete = { confirm = r })
+                    key(st.listRevision) {
+                        ReplayCard(r, rows, act, inline, details = { details = r }, delete = { confirm = r })
+                    }
                 }
             }
         }

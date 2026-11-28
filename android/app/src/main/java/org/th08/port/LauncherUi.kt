@@ -89,6 +89,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -102,17 +103,18 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -131,7 +133,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.window.core.layout.WindowHeightSizeClass
-import androidx.window.core.layout.WindowWidthSizeClass
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
@@ -151,6 +152,7 @@ import androidx.compose.ui.text.style.TextAlign
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
+import androidx.window.core.layout.WindowWidthSizeClass
 
 // One table entry as edited on screen; value "" = unset, booleans "on"/"off".
 class Setting(val e: Entry, initial: String) {
@@ -662,20 +664,51 @@ private fun SettingsScreen(
 ) {
     val shown = cats.firstOrNull { it.id == cat } ?: if (wide) cats.first() else null
     val sections = rememberLazyListState()
-    val detail = key(shown?.id) { rememberLazyListState() }
+    val details = rememberSaveableStateHolder()
     if (wide) {
         Row(Modifier.fillMaxSize()) {
             CategoryList(cats, sections, shown?.id, chevron = false, Modifier.weight(1f).fillMaxHeight(), select)
             VerticalDivider()
             Box(Modifier.weight(2f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
-                shown?.let { CategoryPage(it, detail, data, act, showInfo, toggleDev, edit, Modifier.widthIn(max = 600.dp).fillMaxSize()) }
+                shown?.let {
+                    details.SaveableStateProvider("wide:${it.id}") {
+                        CategoryPage(it, rememberSettingsDetailState(), data, act, showInfo, toggleDev, edit,
+                            Modifier.widthIn(max = 600.dp).fillMaxSize())
+                    }
+                }
             }
         }
     } else if (shown == null) {
         CategoryList(cats, sections, null, chevron = true, Modifier.fillMaxSize(), select)
     } else {
-        CategoryPage(shown, detail, data, act, showInfo, toggleDev, edit, Modifier.fillMaxSize())
+        details.SaveableStateProvider("compact:${shown.id}") {
+            CategoryPage(shown, rememberSettingsDetailState(), data, act, showInfo, toggleDev, edit, Modifier.fillMaxSize())
+        }
     }
+}
+
+@Composable
+private fun rememberSettingsDetailState(): LazyListState {
+    var item by rememberSaveable { mutableIntStateOf(0) }
+    var offset by rememberSaveable { mutableIntStateOf(0) }
+    val state = remember { LazyListState(item, offset) }
+    LaunchedEffect(state) {
+        var wasScrolling = false
+        snapshotFlow {
+            Triple(state.isScrollInProgress, state.canScrollForward,
+                state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset)
+        }.collect { (scrolling, canScrollForward, position) ->
+            val (index, pixels) = position
+            if (scrolling || wasScrolling) {
+                item = index
+                offset = pixels
+            } else if (canScrollForward && (index < item || index == item && pixels < offset)) {
+                state.requestScrollToItem(item, offset)
+            }
+            wasScrolling = scrolling
+        }
+    }
+    return state
 }
 
 @Composable

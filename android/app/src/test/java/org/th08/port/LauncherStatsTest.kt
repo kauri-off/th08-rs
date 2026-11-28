@@ -134,6 +134,7 @@ class LauncherStatsTest {
         val work = ArrayDeque<() -> Unit>()
         val publications = ArrayDeque<() -> Unit>()
         val transfers = SaveTransfers({ work.add(it) }, { publications.add(it) })
+        val owner = Any()
         val replay = ReplayItem("fixture.rpy", "/fixture.rpy", score = 100)
         val loader: suspend (StatsRequest) -> Result<JSONObject> = { Result.success(summary()) }
         var restoresSettings = false
@@ -150,12 +151,12 @@ class LauncherStatsTest {
         val play = label(R.string.play)
         val watch = label(R.string.replays_watch)
         play.assertIsEnabled()
-        compose.runOnIdle { assertTrue(transfers.beginRestore(true)) }
+        compose.runOnIdle { assertTrue(transfers.beginRestore(true, owner)) }
         play.assertIsNotEnabled()
         navigate(R.string.replays_title)
         watch.assertIsNotEnabled()
         compose.runOnIdle {
-            transfers.restore { settings ->
+            transfers.restore(owner) { settings ->
                 restoresSettings = settings
                 SaveOutcome.Imported(2, null)
             }
@@ -173,18 +174,18 @@ class LauncherStatsTest {
         assertEquals(1, transfers.commit)
 
         compose.runOnIdle {
-            assertTrue(transfers.beginRestore(false))
-            transfers.cancelRestore()
+            assertTrue(transfers.beginRestore(false, owner))
+            transfers.cancelRestore(owner)
             assertFalse(transfers.state.restoring)
-            assertTrue(transfers.beginRestore(false))
-            transfers.restore { error("invalid ZIP") }
+            assertTrue(transfers.beginRestore(false, owner))
+            transfers.restore(owner) { error("invalid ZIP") }
             work.removeFirst()()
             publications.removeFirst()()
             assertEquals(SaveOutcome.Failed(false, "invalid ZIP"), transfers.state.outcome)
             assertEquals(2, transfers.commit)
             assertEquals(1, transfers.settingsCommit)
-            assertTrue(transfers.beginRestore(true))
-            transfers.restore {
+            assertTrue(transfers.beginRestore(true, owner))
+            transfers.restore(owner) {
                 parseSaveReply("""{"error":"Restore stopped after replacing 1 save file","backup":"/recovery.zip"}""", false)
             }
             work.removeFirst()()
