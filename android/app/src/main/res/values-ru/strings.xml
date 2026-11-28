@@ -121,6 +121,7 @@
   <string name="replays_player">Игрок: %1$s</string>
   <string name="replays_slowdown">Замедление: %1$.2f%%</string>
   <string name="replays_practice">практика</string>
+  <string name="replays_import_conflict">Не удалось импортировать реплей. Выберите реплей и повторите попытку.</string>
   <string name="replays_import_failed">%1$s не импортирован: %2$s</string>
   <string name="replays_exported">Реплей экспортирован</string>
   <string name="replays_export_failed">Экспорт не удался: %s</string>

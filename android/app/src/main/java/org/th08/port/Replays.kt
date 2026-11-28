@@ -1,6 +1,7 @@
 //! Replay browser: the Rust list / import / delete (libth08, replays.rs `bridge`) and its list screen.
 package org.th08.port
 
+import android.os.Bundle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -65,10 +66,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.DataInputStream
 import java.io.File
-import java.io.FileInputStream
+import java.io.InputStream
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.text.NumberFormat
+import java.util.UUID
 
 object Replays {
     init {
@@ -113,14 +118,25 @@ data class ReplayState(
     val canImport get() = !busy && !transferInProgress
 }
 
-internal class ReplayLibrary : ViewModel() {
+private val replayProcess = UUID.randomUUID().toString()
+
+internal class ReplayLibrary(private val transfers: SaveTransfers) : ViewModel() {
+    constructor() : this(saveTransfers)
+
     private sealed interface Picker {
         data object Import : Picker
-        data class Export(val item: ReplayItem, val revision: Int, val stamp: Map<String, Any>) : Picker
+        data class Export(
+            val file: File,
+            val fingerprint: String,
+            val process: String,
+            val version: Pair<Int, Int>,
+            val revision: Int,
+            val item: ReplayItem?,
+        ) : Picker
     }
 
     private var picker: Picker? = null
-    private var listedVersion = saveTransfers.replayVersion
+    private var listedVersion = transfers.replayVersion
     var state by mutableStateOf(ReplayState())
         private set
     var mutating by mutableStateOf(false)
@@ -160,74 +176,121 @@ internal class ReplayLibrary : ViewModel() {
     }
 
     fun isCurrent(item: ReplayItem) =
-        !paused && !pending && state.canUseCards && listedVersion == saveTransfers.replayVersion &&
+        !paused && !pending && state.canUseCards && listedVersion == transfers.replayVersion &&
             state.items.orEmpty().any { it === item }
 
+    fun savePicker(): Bundle? = when (val request = picker) {
+        null -> null
+        Picker.Import -> Bundle().apply { putBoolean("import", true) }
+        is Picker.Export -> Bundle().apply {
+            putString("file", request.file.name)
+            putString("fingerprint", request.fingerprint)
+            putString("process", request.process)
+            putInt("saveVersion", request.version.first)
+            putInt("replayVersion", request.version.second)
+            putInt("revision", request.revision)
+        }
+    }
+
+    fun restorePicker(saved: Bundle, directory: File) {
+        if (picker != null) return
+        val request = if (saved.getBoolean("import")) Picker.Import else {
+            val name = saved.getString("file") ?: return
+            if (name.isEmpty() || name == "." || name == ".." || File(name).name != name) return
+            Picker.Export(
+                File(directory, name),
+                saved.getString("fingerprint") ?: return,
+                saved.getString("process") ?: return,
+                saved.getInt("saveVersion") to saved.getInt("replayVersion"),
+                saved.getInt("revision"),
+                null,
+            )
+        }
+        if (transfers.beginReplay(this)) picker = request
+    }
+
     fun beginImport(): Boolean {
-        if (state.busy || !saveTransfers.beginReplay(this)) return false
+        if (state.busy || !transfers.beginReplay(this)) return false
         picker = Picker.Import
         return true
     }
 
     fun beginExport(item: ReplayItem): Boolean {
-        if (!isCurrent(item) || !saveTransfers.beginReplay(this)) return false
-        val stamp = runCatching { exportStamp(item) }.getOrElse {
-            saveTransfers.cancelReplay(this)
+        if (!isCurrent(item) || !transfers.beginReplay(this)) return false
+        val file = File(item.path)
+        val fingerprint = runCatching { exportSnapshot(file).second }.getOrElse {
+            transfers.cancelReplay(this)
             failure(it.message ?: it.toString())
             return false
         }
-        picker = Picker.Export(item, revision, stamp)
+        picker = Picker.Export(file, fingerprint, replayProcess, transfers.replayVersion, revision, item)
         return true
     }
 
     fun cancelPicker() {
         if (picker == null) return
         picker = null
-        saveTransfers.cancelReplay(this)
+        transfers.cancelReplay(this)
         refresh()
     }
 
-    fun finishImport(selected: Boolean, job: () -> Pair<String?, Boolean>) {
-        if (picker != Picker.Import) return
+    fun finishImport(selected: Boolean, conflict: String, job: () -> Pair<String?, Boolean>) {
+        if (picker != Picker.Import) {
+            if (selected) failure(conflict)
+            return
+        }
         if (!selected) cancelPicker()
         else {
             picker = null
-            runTransfer(changesLibrary = true, job)
+            if (!runTransfer(changesLibrary = true, job)) failure(conflict)
         }
     }
 
-    fun finishExport(conflict: String, job: ((FileInputStream) -> Pair<String?, Boolean>)?) {
+    fun finishExport(conflict: String, job: ((InputStream) -> Pair<String?, Boolean>)?) {
         val export = picker as? Picker.Export
         if (export == null) {
             if (job != null) failure(conflict)
             return
         }
-        if (job == null || export.revision != revision || !isCurrent(export.item)) {
+        val staleList = export.item?.let { export.revision != revision || !isCurrent(it) } ?: false
+        val staleVersion = export.process == replayProcess && export.version != transfers.replayVersion
+        if (job == null || staleList || staleVersion) {
             cancelPicker()
             if (job != null) failure(conflict)
             return
         }
         picker = null
         val started = runTransfer(changesLibrary = false) {
-            val input = runCatching { FileInputStream(export.item.path) }.getOrNull()
+            val (bytes, fingerprint) = runCatching { exportSnapshot(export.file) }.getOrNull()
                 ?: return@runTransfer conflict to true
-            input.use {
-                val current = runCatching { exportStamp(export.item) }.getOrNull()
-                if (current == export.stamp) job(it) else conflict to true
-            }
+            if (fingerprint == export.fingerprint) ByteArrayInputStream(bytes).use(job) else conflict to true
         }
         if (!started) failure(conflict)
     }
 
-    private fun exportStamp(item: ReplayItem): Map<String, Any> =
-        Files.readAttributes(File(item.path).toPath(), "unix:dev,ino,size,lastModifiedTime,ctime")
+    private fun exportSnapshot(file: File): Pair<ByteArray, String> {
+        val path = file.toPath()
+        val keys = "unix:dev,ino,size,lastModifiedTime,ctime,isRegularFile"
+        val before = Files.readAttributes(path, keys)
+        val size = before["size"] as Long
+        require(before["isRegularFile"] == true && size in 1..Replays.MAX_RPY)
+        val bytes = ByteArray(size.toInt())
+        DataInputStream(file.inputStream()).use {
+            it.readFully(bytes)
+            check(it.read() == -1)
+        }
+        check(before == Files.readAttributes(path, keys))
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        return bytes to listOf(before["dev"], before["ino"], size, before["lastModifiedTime"], before["ctime"], digest)
+            .joinToString(":")
+    }
 
     fun delete(item: ReplayItem, job: () -> Pair<String?, Boolean>) {
-        if (isCurrent(item) && saveTransfers.beginReplay(this)) runTransfer(changesLibrary = true, job)
+        if (isCurrent(item) && transfers.beginReplay(this)) runTransfer(changesLibrary = true, job)
     }
 
     private fun runTransfer(changesLibrary: Boolean, job: () -> Pair<String?, Boolean>): Boolean {
-        val started = saveTransfers.runReplay(this, changesLibrary, job) { message, failed ->
+        val started = transfers.runReplay(this, changesLibrary, job) { message, failed ->
             mutating = false
             state = state.copy(message = message, failed = failed)
             if (!cleared) refresh()
@@ -241,8 +304,8 @@ internal class ReplayLibrary : ViewModel() {
 
     override fun onCleared() {
         cleared = true
-        saveTransfers.cancelRestore(this)
-        saveTransfers.cancelReplay(this)
+        transfers.cancelRestore(this)
+        transfers.cancelReplay(this)
     }
 
     fun failure(message: String) {
@@ -257,11 +320,11 @@ internal class ReplayLibrary : ViewModel() {
             while (!paused && !mutating && pending) {
                 pending = false
                 val requested = revision
-                val version = saveTransfers.replayVersion
+                val version = transfers.replayVersion
                 val byScore = state.byScore
                 val source = read
                 val list = withContext(Dispatchers.IO) { runCatching { source(byScore) } }
-                if (requested == revision && version == saveTransfers.replayVersion && !paused && !mutating) {
+                if (requested == revision && version == transfers.replayVersion && !paused && !mutating) {
                     listedVersion = version
                     state = state.copy(
                         items = list.getOrNull() ?: state.items,

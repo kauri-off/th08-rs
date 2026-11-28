@@ -10,6 +10,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import java.nio.file.Files
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
@@ -118,6 +119,85 @@ class LauncherReplayTest {
         assertFalse(transfers.beginReplay(first))
         transfers.cancelRestore(second)
         assertTrue(transfers.beginReplay(first))
+    }
+
+    @Test
+    fun recreatedImportOwnsReservationUntilResultOrCancellation() {
+        val originalTransfers = SaveTransfers({ it() }, { it() })
+        val original = ReplayLibrary(originalTransfers)
+        assertTrue(original.beginImport())
+        val saved = checkNotNull(original.savePicker())
+        val work = ArrayDeque<() -> Unit>()
+        val transfers = SaveTransfers({ work.add(it) }, { it() })
+        val recreated = ReplayLibrary(transfers)
+        val other = ReplayLibrary(transfers)
+        val dir = Files.createTempDirectory("replay-picker").toFile()
+        try {
+            recreated.restorePicker(saved, dir)
+            assertFalse(other.beginImport())
+            assertFalse(transfers.beginRestore(true, other))
+            recreated.finishImport(true, "conflict") { "imported" to false }
+            work.removeFirst()()
+            assertEquals("imported", recreated.state.message)
+            assertEquals(1, transfers.replayCommit)
+            assertEquals(null, recreated.savePicker())
+
+            assertTrue(other.beginImport())
+            recreated.restorePicker(saved, dir)
+            recreated.finishImport(true, "conflict") { error("another picker owns the reservation") }
+            assertEquals("conflict", recreated.state.message)
+            assertTrue(transfers.state.replayTransfer)
+            other.finishImport(false, "conflict") { error("cancelled") }
+            assertFalse(transfers.state.replayTransfer)
+            assertTrue(transfers.beginRestore(true, recreated))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun recreatedExportWritesOnlyTheSelectedFileVersion() {
+        val dir = Files.createTempDirectory("replay-picker").toFile()
+        try {
+            val file = dir.resolve("sample.rpy").apply { writeText("original") }
+            val item = ReplayItem(file.name, file.path)
+            val transfers = SaveTransfers({ it() }, { it() })
+            val original = ReplayLibrary(transfers)
+            original.source { listOf(item) }
+            original.refresh()
+            awaitPublication { original.isCurrent(item) }
+            assertTrue(original.beginExport(item))
+            val saved = checkNotNull(original.savePicker())
+            assertFalse(ReplayLibrary(transfers).beginImport())
+            original.cancelPicker()
+
+            val work = ArrayDeque<() -> Unit>()
+            val newTransfers = SaveTransfers({ work.add(it) }, { it() })
+            val recreated = ReplayLibrary(newTransfers)
+            recreated.restorePicker(saved, dir)
+            assertFalse(newTransfers.beginRestore(true, Any()))
+            recreated.finishExport("conflict") {
+                assertEquals("original", it.readBytes().decodeToString())
+                "exported" to false
+            }
+            work.removeFirst()()
+            assertEquals("exported", recreated.state.message)
+            assertFalse(newTransfers.state.replayTransfer)
+
+            val mtime = Files.getLastModifiedTime(file.toPath())
+            file.writeText("modified")
+            Files.setLastModifiedTime(file.toPath(), mtime)
+            val stale = ReplayLibrary(newTransfers)
+            stale.restorePicker(saved, dir)
+            var wrote = false
+            stale.finishExport("conflict") { wrote = true; null to false }
+            work.removeFirst()()
+            assertFalse(wrote)
+            assertEquals("conflict", stale.state.message)
+            assertFalse(newTransfers.state.replayTransfer)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     private fun awaitPublication(condition: () -> Boolean) {

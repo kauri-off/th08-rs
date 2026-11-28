@@ -45,6 +45,7 @@ private const val ONCE_KEYS = "once_keys"
 private const val ONCE_VALUES = "once_values"
 private const val RESTORE_SETTINGS = "restore_settings"
 private const val SAVE_EXPORT_PATH = "save_export_path"
+private const val REPLAY_PICKER = "replay_picker"
 private const val REPLAY_SORT = "replay_sort"
 
 class LauncherActivity : ComponentActivity(), LauncherActions {
@@ -94,6 +95,9 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
         if (lastNonConfigurationInstance == null && savedInstanceState?.containsKey(RESTORE_SETTINGS) == true) {
             saveTransfers.beginRestore(savedInstanceState.getBoolean(RESTORE_SETTINGS), replayLibrary)
         }
+        if (lastNonConfigurationInstance == null) {
+            savedInstanceState?.getBundle(REPLAY_PICKER)?.let { replayLibrary.restorePicker(it, replayDir) }
+        }
         val replayDir = replayDir.path
         replayLibrary.source { byScore ->
             val req = JSONObject().put("op", "list").put("dir", replayDir).put("sort", if (byScore) "score" else "date")
@@ -139,7 +143,9 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
                     finishReplayExport(uri)
                 }
                 val rpyImp = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-                    replayLibrary.finishImport(uris.isNotEmpty()) { readReplayDocs(uris) }
+                    replayLibrary.finishImport(
+                        uris.isNotEmpty(), replayStrings().getString(R.string.replays_import_conflict),
+                    ) { readReplayDocs(uris) }
                 }
                 exportReplayDoc = { name -> rpyExp.launch(name) }
                 importReplayDocs = { rpyImp.launch(arrayOf("application/octet-stream", "*/*")) }
@@ -216,6 +222,7 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
             saveTransfers.pendingSettings?.let { outState.putBoolean(RESTORE_SETTINGS, it) }
         }
         outState.putString(SAVE_EXPORT_PATH, saveExportPath)
+        replayLibrary.savePicker()?.let { outState.putBundle(REPLAY_PICKER, it) }
         outState.putBoolean(REPLAY_SORT, replayLibrary.state.byScore)
     }
 

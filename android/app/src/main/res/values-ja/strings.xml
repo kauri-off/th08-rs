@@ -122,6 +122,7 @@
   <string name="replays_player">プレイヤー: %1$s</string>
   <string name="replays_slowdown">処理落ち率: %1$.2f%%</string>
   <string name="replays_practice">練習</string>
+  <string name="replays_import_conflict">リプレイを読み込めませんでした。もう一度リプレイを選んでください。</string>
   <string name="replays_import_failed">%1$s は読み込めませんでした: %2$s</string>
   <string name="replays_exported">リプレイを書き出しました</string>
   <string name="replays_export_failed">書き出しに失敗しました: %s</string>
