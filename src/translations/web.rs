@@ -6,7 +6,7 @@ use js_sys::{Array, Promise, Uint8Array};
 use th08_thcrap::Progress;
 use th08_thcrap::manage;
 use th08_thcrap::thcrap::Vanilla;
-use th08_thcrap::thpatch::Client;
+use th08_thcrap::thpatch::{BROWSER_FETCH_ROUNDS, Client};
 use th08_thcrap::vfs;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
@@ -16,9 +16,7 @@ use super::{Manager, Outcome, Report};
 // The in-memory folder a job builds under; emptied after each job.
 pub const CONFIG: &str = "/th08";
 
-// Requests in flight at once, and rounds before a job gives up (a language chain needs about ten).
 const PARALLEL: usize = 8;
-const MAX_ROUNDS: usize = 40;
 const NOT_FETCHED: &str = "not fetched yet";
 
 #[expect(clippy::needless_pass_by_value, reason = "a map_err callback")]
@@ -111,7 +109,7 @@ async fn rounds<T>(
     mut job: impl FnMut() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let (mut done, mut total) = (0, 0);
-    for _ in 0..MAX_ROUNDS {
+    for _ in 0..BROWSER_FETCH_ROUNDS {
         let out = job();
         let pending = c.take_pending();
         if pending.is_empty() {
@@ -125,7 +123,7 @@ async fn rounds<T>(
         })
         .await;
     }
-    anyhow::bail!("the server's files did not settle after {MAX_ROUNDS} rounds")
+    anyhow::bail!("the server's files did not settle after {BROWSER_FETCH_ROUNDS} rounds")
 }
 
 // Lets the page draw (the build that follows holds the event loop for a while).

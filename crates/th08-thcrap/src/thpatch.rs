@@ -1,6 +1,6 @@
 //! thpatch repository access, patch metadata and cached downloads.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -19,6 +19,10 @@ const MAX_ITEMS: usize = 5000;
 const MAX_TOTAL: u64 = 512 << 20;
 // Parallel requests of one download.
 const WORKERS: usize = 8;
+pub const BROWSER_FETCH_ROUNDS: usize = 40;
+// Leave rounds for repo lookup, auxiliary dependencies, asset fetches and the final retry.
+pub(crate) const MAX_LANGUAGE_LAYERS: usize = BROWSER_FETCH_ROUNDS - MAX_AUX_DEPTH - 8;
+const MAX_AUX_DEPTH: usize = 8;
 
 // Text inputs of the importer: stringdefs + themes at the patch root; jdiff and the three spell/music
 // tables under th08/. Full `th08/*.end` replacements are logic keys and are skipped.
@@ -34,6 +38,10 @@ pub fn is_text(name: &str) -> bool {
     };
     let l = r.to_ascii_lowercase();
     l.ends_with(".jdiff") || matches!(l.as_str(), "spells.js" | "spellcomments.js" | "musiccmt.js")
+}
+
+pub(crate) fn is_th08_text(name: &str) -> bool {
+    name.starts_with("th08/") && is_text(name)
 }
 
 // Texture replacements under th08/.
@@ -92,10 +100,19 @@ pub(crate) fn json_object(b: &[u8], what: &str) -> Result<Map<String, Value>> {
 
 // `files.js`: live file → CRC32 (deleted files are `null` and dropped).
 pub fn file_list(files_js: &[u8]) -> Result<BTreeMap<String, u32>> {
-    Ok(json_object(files_js, "files.js")?
-        .into_iter()
-        .filter_map(|(k, v)| Some((k, file_crc(&v)?)))
-        .collect())
+    parse_file_list(files_js, false)
+}
+
+fn parse_file_list(files_js: &[u8], language: bool) -> Result<BTreeMap<String, u32>> {
+    let mut files = BTreeMap::new();
+    for (name, value) in json_object(files_js, "files.js")? {
+        if let Some(crc) = file_crc(&value) {
+            files.insert(name, crc);
+        } else if language && !value.is_null() && (is_th08_text(&name) || is_image(&name)) {
+            anyhow::bail!("files.js: invalid CRC for {name}");
+        }
+    }
+    Ok(files)
 }
 
 pub(crate) fn file_crc(v: &Value) -> Option<u32> {
@@ -106,8 +123,7 @@ fn split_dependency<'a>(repo: &'a str, name: &'a str) -> (&'a str, &'a str) {
     name.rsplit_once('/').unwrap_or((repo, name))
 }
 
-pub(crate) fn language_dependencies(patch_js: &[u8]) -> Result<Vec<String>> {
-    let meta = json_object(patch_js, "patch.js")?;
+fn language_dependencies(meta: &Map<String, Value>) -> Result<Vec<String>> {
     let Some(deps) = meta.get("dependencies") else {
         return Ok(Vec::new());
     };
@@ -299,64 +315,14 @@ impl Client {
 
     pub fn patch(&self, repo: &str, id: &str) -> Result<Patch> {
         let base = format!("{}{id}/", self.repo_base(repo)?);
-        let meta = json_object(&self.get(&format!("{base}patch.js"))?, "patch.js")?;
-        let files_raw = self.get(&format!("{base}files.js"))?;
-        let files = file_list(&files_raw)?;
-        Ok(Patch {
-            repo: repo.to_string(),
-            id: id.to_string(),
-            base,
-            meta,
-            files_raw,
-            files,
-        })
+        patch_at(|url| self.get(url), base, repo, id)
     }
 
     // `lang` and every patch it depends on, dependencies first (thcrap's stacking order, the language last);
     // `langs_only` follows only `lang_*` dependencies (the text layers).
     pub fn chain(&self, lang: &str, langs_only: bool, p: &dyn Progress) -> Result<Vec<Patch>> {
-        anyhow::ensure!(valid_lang(lang), "{lang}: not a lang_xx patch id");
-        let mut out: Vec<Patch> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut v = Visit {
-            out: &mut out,
-            seen: &mut seen,
-            langs_only,
-            p,
-        };
-        self.visit("thpatch", lang, &mut v, 0)?;
-        Ok(out)
+        chain_with(|repo, id| self.patch(repo, id), lang, langs_only, p)
     }
-
-    fn visit(&self, repo: &str, id: &str, v: &mut Visit<'_>, depth: usize) -> Result<()> {
-        let language = repo == "thpatch" && valid_lang(id);
-        let key = format!("{repo}/{id}");
-        if (v.langs_only && !valid_lang(id)) || v.seen.contains(&key) {
-            return Ok(());
-        }
-        if depth > 8 {
-            anyhow::ensure!(
-                !language,
-                "language {id}: patch dependency chain exceeds eight levels"
-            );
-            return Ok(());
-        }
-        v.seen.insert(key);
-        let p = match self.patch(repo, id) {
-            Ok(p) => p,
-            Err(e) if !language => {
-                v.p.line(&format!("  dependency {repo}/{id}: {e:#}"));
-                return Ok(());
-            }
-            Err(e) => return Err(e).with_context(|| format!("language {id}")),
-        };
-        for (r, d) in p.dependencies() {
-            self.visit(&r, &d, v, depth + 1)?;
-        }
-        v.out.push(p);
-        Ok(())
-    }
-
     // Downloads `(url, path, crc)` items in parallel, skipping files already there with the right CRC; returns the
     // failed requests.
     fn download_all(&self, items: &[(String, PathBuf, u32)], prog: &dyn Progress) -> Vec<String> {
@@ -402,6 +368,216 @@ impl Client {
     }
 }
 
+pub(crate) fn patch_at(
+    get: impl Fn(&str) -> Result<Vec<u8>>,
+    base: String,
+    repo: &str,
+    id: &str,
+) -> Result<Patch> {
+    let meta = get(&format!("{base}patch.js")).context("read patch.js");
+    let files_raw = get(&format!("{base}files.js")).context("read files.js");
+    let meta = json_object(&meta?, "patch.js")?;
+    let files_raw = files_raw?;
+    let files = parse_file_list(&files_raw, repo == "thpatch" && valid_lang(id))?;
+    Ok(Patch {
+        repo: repo.to_string(),
+        id: id.to_string(),
+        base,
+        meta,
+        files_raw,
+        files,
+    })
+}
+
+pub(crate) struct LanguagePatch<T, D = Vec<String>> {
+    pub patch: T,
+    pub bases: D,
+    depth: usize,
+}
+
+type Frontier = BTreeMap<String, Option<String>>;
+
+fn walk_languages<T, D: AsRef<[String]>>(
+    roots: impl IntoIterator<Item = String>,
+    mut load: impl FnMut(Frontier) -> Result<BTreeMap<String, (T, D)>>,
+) -> Result<BTreeMap<String, LanguagePatch<T, D>>> {
+    let mut pending: Frontier = roots.into_iter().map(|id| (id, None)).collect();
+    let mut seen: BTreeSet<_> = pending.keys().cloned().collect();
+    let mut graph = BTreeMap::new();
+    for depth in 0..MAX_LANGUAGE_LAYERS {
+        if pending.is_empty() {
+            break;
+        }
+        for (id, (patch, bases)) in load(std::mem::take(&mut pending))? {
+            for base in bases.as_ref() {
+                if seen.insert(base.clone()) {
+                    pending.insert(base.clone(), Some(id.clone()));
+                }
+            }
+            graph.insert(
+                id,
+                LanguagePatch {
+                    patch,
+                    bases,
+                    depth,
+                },
+            );
+        }
+    }
+    if let Some((id, _)) = pending.first_key_value() {
+        anyhow::bail!("language {id}: patch dependency chain exceeds {MAX_LANGUAGE_LAYERS} layers");
+    }
+    Ok(graph)
+}
+
+pub(crate) fn load_languages<T: Send>(
+    roots: impl IntoIterator<Item = String>,
+    load: impl Fn(&str) -> Result<Patch> + Sync,
+    project: impl Fn(Patch) -> T + Sync,
+) -> Result<BTreeMap<String, LanguagePatch<T>>> {
+    walk_languages(roots, |pending| {
+        let batch: Vec<_> = pending.into_iter().collect();
+        let rows = Mutex::new(BTreeMap::new());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        crate::parallel(WORKERS.min(batch.len()), || {
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((id, parent)) = batch.get(i) else {
+                    break;
+                };
+                let row = load(id)
+                    .and_then(|patch| {
+                        let bases =
+                            language_dependencies(&patch.meta).context("patch.js dependencies")?;
+                        Ok((project(patch), bases))
+                    })
+                    .with_context(|| match parent {
+                        Some(parent) => format!("language {id} required by {parent}"),
+                        None => format!("language {id}"),
+                    });
+                crate::lock(&rows).insert(id.clone(), row);
+            }
+        });
+        rows.into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .into_iter()
+            .map(|(id, row)| Ok((id, row?)))
+            .collect()
+    })
+}
+
+pub(crate) fn check_language_chain<T>(
+    id: &str,
+    patches: &BTreeMap<String, LanguagePatch<T>>,
+) -> Result<()> {
+    walk_languages([id.to_string()], |pending| {
+        Ok(pending
+            .into_keys()
+            .map(|id| {
+                let bases = patches[&id].bases.as_slice();
+                (id, ((), bases))
+            })
+            .collect())
+    })?;
+    Ok(())
+}
+
+enum Visit {
+    Enter {
+        repo: String,
+        id: String,
+        depth: usize,
+        required: bool,
+    },
+    Emit(Patch),
+}
+
+pub(crate) fn chain_with(
+    load: impl Fn(&str, &str) -> Result<Patch> + Sync,
+    lang: &str,
+    langs_only: bool,
+    p: &dyn Progress,
+) -> Result<Vec<Patch>> {
+    anyhow::ensure!(valid_lang(lang), "{lang}: not a lang_xx patch id");
+    let mut languages = load_languages(
+        [lang.to_string()],
+        |id| load("thpatch", id),
+        std::convert::identity,
+    )?;
+    let mut todo = vec![Visit::Enter {
+        repo: "thpatch".into(),
+        id: lang.into(),
+        depth: 0,
+        required: true,
+    }];
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    while let Some(visit) = todo.pop() {
+        let (repo, id, depth, required) = match visit {
+            Visit::Enter {
+                repo,
+                id,
+                depth,
+                required,
+            } => (repo, id, depth, required),
+            Visit::Emit(patch) => {
+                out.push(patch);
+                continue;
+            }
+        };
+        let key = format!("{repo}/{id}");
+        if (langs_only && !valid_lang(&id)) || seen.contains(&key) {
+            continue;
+        }
+        let language = repo == "thpatch" && valid_lang(&id);
+        if depth > MAX_AUX_DEPTH && !required {
+            anyhow::ensure!(
+                !language || languages.contains_key(&id),
+                "language {id}: patch dependency chain exceeds eight levels"
+            );
+            continue;
+        }
+        seen.insert(key);
+        let node = if language {
+            languages.remove(&id)
+        } else {
+            None
+        };
+        let in_graph = node.is_some();
+        let (patch, aux_depth) = if let Some(node) = node {
+            // A long-first language path can still have a short route for auxiliary dependencies.
+            let aux_depth = if depth > MAX_AUX_DEPTH {
+                node.depth
+            } else {
+                depth
+            };
+            (node.patch, aux_depth)
+        } else {
+            match load(&repo, &id) {
+                Ok(patch) => (patch, depth),
+                Err(e) if !language => {
+                    p.line(&format!("  dependency {repo}/{id}: {e:#}"));
+                    continue;
+                }
+                Err(e) => return Err(e).with_context(|| format!("language {id}")),
+            }
+        };
+        let deps = patch.dependencies();
+        todo.push(Visit::Emit(patch));
+        todo.extend(deps.into_iter().rev().map(|(repo, id)| {
+            let required = in_graph && repo == "thpatch" && valid_lang(&id);
+            let depth = if required { depth } else { aux_depth } + 1;
+            Visit::Enter {
+                repo,
+                id,
+                depth,
+                required,
+            }
+        }));
+    }
+    Ok(out)
+}
+
 fn check_count(lang: &str, n: usize) -> Result<()> {
     anyhow::ensure!(
         n <= MAX_ITEMS,
@@ -436,14 +612,6 @@ pub struct FontDecl {
 pub struct Fonts {
     pub face: Option<(String, String)>,
     pub decls: Vec<FontDecl>,
-}
-
-// Patch-chain state of `Client::chain`.
-struct Visit<'a> {
-    out: &'a mut Vec<Patch>,
-    seen: &'a mut std::collections::HashSet<String>,
-    langs_only: bool,
-    p: &'a dyn Progress,
 }
 
 // A fetched language: cache folder (`files.js`, `patch.js`, `SOURCE.txt`, `th08/…`, `fonts/<repo>_<patch>/…`,
@@ -799,14 +967,15 @@ mod tests {
     fn catalog_language_dependencies() {
         let deps = br#"{"dependencies":["PookChang'e/fonts","team/repo/lang_other","base.pack","lang_base","thpatch/lang_second"]}"#;
         assert_eq!(
-            language_dependencies(deps).unwrap(),
+            language_dependencies(&json_object(deps, "patch.js").unwrap()).unwrap(),
             ["lang_base", "lang_second"]
         );
         assert_eq!(
             split_dependency("thpatch", "team/repo/lang_other"),
             ("team/repo", "lang_other")
         );
-        let error = language_dependencies(br#"{"dependencies":["thpatch/lang_%2f"]}"#).unwrap_err();
+        let meta = json_object(br#"{"dependencies":["thpatch/lang_%2f"]}"#, "patch.js").unwrap();
+        let error = language_dependencies(&meta).unwrap_err();
         assert!(error.to_string().contains("thpatch/lang_%2f"));
     }
 }
