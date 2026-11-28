@@ -291,7 +291,7 @@ fn settings_rig(lang: &str) -> Rig {
 }
 
 fn settings_fixture(lang: &str, size: (u32, u32), overlay: bool) -> Rig {
-    settings_fixture_with_margin(lang, size, overlay, "0", SafeArea::default())
+    settings_fixture_with_margin(lang, size, overlay, "0", SafeArea::default(), 2.75)
 }
 
 #[expect(clippy::cast_sign_loss, reason = "margin and density are positive")]
@@ -301,6 +301,7 @@ fn settings_fixture_with_margin(
     overlay: bool,
     margin: &str,
     insets: SafeArea,
+    density: f32,
 ) -> Rig {
     let mut s = Settings::default();
     s.scene_ui = true;
@@ -310,7 +311,7 @@ fn settings_fixture_with_margin(
         .unwrap();
     let shot = Shot {
         touch: overlay,
-        density: 2.75,
+        density,
         settings: Some(usize::from(overlay)),
         ..Shot::default()
     };
@@ -640,8 +641,14 @@ fn settings_resize_reveals_key_focus_and_preserves_touch_scroll() {
         ((720, 480), Modality::Keys, "16"),
         ((720, 480), Modality::Touch, "16"),
     ] {
-        let mut r =
-            settings_fixture_with_margin("en", (1920, 1920), true, margin, SafeArea::default());
+        let mut r = settings_fixture_with_margin(
+            "en",
+            (1920, 1920),
+            true,
+            margin,
+            SafeArea::default(),
+            2.75,
+        );
         let row = r.model.keys().len();
         let tag = settings::row_tag(row);
         r.model.apply(Input::Tap(Target::Row(row)));
@@ -736,7 +743,7 @@ fn settings_public_margin_reserves_space_for_rows() {
     ] {
         for lang in ["en", "ru", "ja"] {
             for overlay in [true, false] {
-                let mut r = settings_fixture_with_margin(lang, size, overlay, "16", insets);
+                let mut r = settings_fixture_with_margin(lang, size, overlay, "16", insets, 2.75);
                 assert_eq!(r.safe.rect(size.0, size.1), safe);
                 let groups = r.model.tabs();
                 let count = groups.len();
@@ -794,16 +801,22 @@ fn settings_public_margin_reserves_space_for_rows() {
 #[test]
 fn settings_stepped_tabs_use_available_width_with_asymmetric_insets() {
     let size = (720, 480);
-    for (left, right) in [(63, 112), (62, 113), (112, 63)] {
+    for (density, left, right) in [
+        (2.75, 63, 112),
+        (2.75, 62, 113),
+        (2.75, 112, 63),
+        (3.0, 79, 112),
+        (3.0, 112, 79),
+    ] {
         let insets = SafeArea {
             left,
             right,
             ..SafeArea::default()
         };
         for lang in ["en", "ru", "ja"] {
-            let mut r = settings_fixture_with_margin(lang, size, true, "16", insets);
+            let mut r = settings_fixture_with_margin(lang, size, true, "16", insets, density);
             let scene = r.settings_frame(0.0);
-            let case = format!("{size:?}, {insets:?}, {lang}");
+            let case = format!("{size:?} @{density}, {insets:?}, {lang}");
             check_settings_hits(&r, &scene, &case);
             let mut tabs = scene
                 .hits
@@ -827,7 +840,7 @@ fn settings_stepped_tabs_use_available_width_with_asymmetric_insets() {
 #[test]
 fn settings_extreme_insets_keep_hits_safe() {
     for size in [(720, 340), (720, 200), (300, 480), (80, 80)] {
-        let mut r = settings_fixture_with_margin("en", size, true, "16", SafeArea::default());
+        let mut r = settings_fixture_with_margin("en", size, true, "16", SafeArea::default(), 2.75);
         let scene = r.settings_frame(0.0);
         let [x, y, w, h] = r.safe.rect(size.0, size.1).map(|v| v / scene.scale);
         let safe = Rect::new(x, y, w, h);

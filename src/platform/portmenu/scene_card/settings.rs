@@ -73,7 +73,7 @@ impl SettingsLayout {
     ) -> Self {
         let u = lay.ppp;
         let [x, top, w, h] = safe.rect(size.0, size.1).map(|v| v / u);
-        let [fx, _, fw, _] = lay.frame.map(|v| v / u);
+        let fx = lay.frame[0] / u;
         let ty = Typography::new(&lay);
         let groups = model.tabs();
         let split = lay.shape == Shape::Split
@@ -88,34 +88,9 @@ impl SettingsLayout {
             })
             .collect();
         let min_size = lay.font(13.0, 13.0);
-        let tab_min = if lay.touch && !split {
-            labels
-                .iter()
-                .flat_map(|label| unbreakable(label))
-                .map(|piece| measure.width(piece, Face::Serif, min_size) + 8.0)
-                .fold(ty.tap, f32::max)
-        } else {
-            0.0
-        };
-        let pad = if split { 44.0f32 } else { 28.0 }.min(w * 0.09);
-        let pad = if lay.touch {
-            pad.min(((w - ty.tap * 3.0) * 0.5).max(0.0))
-        } else {
-            pad
-        };
-        let p = match lay.shape {
-            Shape::Split => fx + fw * 416.0 / 640.0,
-            Shape::Pillar => fx + fw * 421.33 / 640.0,
-            Shape::Column => (fx + fw * 360.0 / 640.0).min(x + w - 534.0),
-        };
-        let p = if tab_min > 0.0 && w > h {
-            p.min(x + w - labels.len() as f32 * tab_min - pad * 2.0)
-        } else if lay.touch && !split {
-            p.min(x + w - ty.tap * 3.0 - pad * 2.0)
-        } else {
-            p
-        }
-        .max(x);
+        let safe = Rect::new(x, top, w, h);
+        let (p, pad, tab_min) =
+            Self::panel_bounds(lay, safe, &labels, split, ty.tap, min_size, measure);
         let strip = |p: f32| Strip {
             band_x: p + pad.min(5.0),
             band_w: (x + w - p - pad - pad.min(5.0)).max(0.0),
@@ -123,7 +98,6 @@ impl SettingsLayout {
             w: (x + w - p - pad * 2.0).max(0.0),
         };
         let text = strip(p);
-        let safe = Rect::new(x, top, w, h);
         let head_y = top + 16.0;
         let head_h = 64.0f32.max(ty.tap);
         let count = labels.len().max(1);
@@ -133,16 +107,7 @@ impl SettingsLayout {
             .max(1);
         let columns = count.div_ceil(count.div_ceil(capacity));
         let equal = text.w / columns as f32;
-        let tab_size = lay.font(if split { 30.0 } else { 22.0 }, 13.0);
-        let largest = labels
-            .iter()
-            .map(|label| measure.width(label, Face::Serif, tab_size))
-            .fold(1.0, f32::max);
-        let tab_size = if split {
-            tab_size
-        } else {
-            (tab_size * (equal - 8.0).max(1.0) / largest).clamp(min_size, tab_size)
-        };
+        let tab_size = Self::tab_font(lay, split, &labels, equal, min_size, measure);
         let (tab_x, tab_y, tab_w, tab_h) = if split {
             let tx = x + 20.0;
             (
@@ -249,6 +214,67 @@ impl SettingsLayout {
             help_size,
             footer,
         }
+    }
+
+    fn panel_bounds(
+        lay: Layout,
+        safe: Rect,
+        labels: &[&str],
+        split: bool,
+        tap: f32,
+        min_size: f32,
+        measure: &dyn Measure,
+    ) -> (f32, f32, f32) {
+        let Rect { x, w, h, .. } = safe;
+        let [fx, _, fw, _] = lay.frame.map(|v| v / lay.ppp);
+        let tab_min = if lay.touch && !split {
+            labels
+                .iter()
+                .flat_map(|label| unbreakable(label))
+                .map(|piece| measure.width(piece, Face::Serif, min_size) + 8.0)
+                .fold(tap, f32::max)
+        } else {
+            0.0
+        };
+        let pad = if split { 44.0f32 } else { 28.0 }.min(w * 0.09);
+        let pad = if lay.touch {
+            pad.min(((w - tap * 3.0) * 0.5).max(0.0))
+        } else {
+            pad
+        };
+        let p = match lay.shape {
+            Shape::Split => fx + fw * 416.0 / 640.0,
+            Shape::Pillar => fx + fw * 421.33 / 640.0,
+            Shape::Column => (fx + fw * 360.0 / 640.0).min(x + w - 534.0),
+        };
+        let p = if tab_min > 0.0 && w > h {
+            p.min(x + w - labels.len() as f32 * tab_min - pad * 2.0)
+        } else if lay.touch && !split {
+            p.min(x + w - tap * 3.0 - pad * 2.0)
+        } else {
+            p
+        }
+        .max(x);
+        (p, pad, tab_min)
+    }
+
+    fn tab_font(
+        lay: Layout,
+        split: bool,
+        labels: &[&str],
+        width: f32,
+        min_size: f32,
+        measure: &dyn Measure,
+    ) -> f32 {
+        let size = lay.font(if split { 30.0 } else { 22.0 }, 13.0);
+        if split {
+            return size;
+        }
+        let largest = labels
+            .iter()
+            .map(|label| measure.width(label, Face::Serif, size))
+            .fold(1.0, f32::max);
+        (size * (width - 8.0).max(1.0) / largest).clamp(min_size, size)
     }
 
     fn list_height(
@@ -747,17 +773,18 @@ impl SteppedTabs {
         let band = self.band;
         let tap = card.ty.tap;
         let selected = card.model.tab();
-        let buttons = self.count > 1 && band.w >= tap * 2.0;
+        let button_width = (band.w * 0.5).min(tap);
+        let buttons = self.count > 1 && button_width + 0.01 >= tap;
         let label = if buttons {
             for (x, dir, tab) in [
                 (band.x, Dir::Left, (selected + self.count - 1) % self.count),
                 (
-                    band.x + band.w - tap,
+                    band.x + band.w - button_width,
                     Dir::Right,
                     (selected + 1) % self.count,
                 ),
             ] {
-                let r = Rect::new(x, band.y, tap, band.h);
+                let r = Rect::new(x, band.y, button_width, band.h);
                 let code = tab_tag(tab);
                 scene.rect(r, CELL);
                 card.marker(scene, r, false, false, false, card.pressed(code), 1.0);
@@ -772,7 +799,12 @@ impl SteppedTabs {
                 });
                 scene.hit(r, code);
             }
-            Rect::new(band.x + tap, band.y, band.w - tap * 2.0, band.h)
+            Rect::new(
+                band.x + button_width,
+                band.y,
+                band.w - button_width * 2.0,
+                band.h,
+            )
         } else {
             band
         };
