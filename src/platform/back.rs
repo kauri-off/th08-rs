@@ -1,14 +1,12 @@
 //! Android OnBackInvokedCallback: the game activity's Back (gesture, button) as a callback into the event loop.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-static PENDING: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-// Binds org.th08.port.BackBridge.nativeBack (UI thread): each call counts one Back and wakes the event loop.
 #[cfg(target_os = "android")]
-pub fn bind(app: &winit::platform::android::activity::AndroidApp) {
-    if android::WAKER.set(app.create_waker()).is_ok() && android::register().is_none() {
+pub fn bind(back: impl Fn() + Send + Sync + 'static) {
+    if android::BACK.set(Box::new(back)).is_ok() && android::register().is_none() {
         log::warn!("back callback: nativeBack not bound, KEYCODE_BACK only");
     }
 }
@@ -18,11 +16,6 @@ pub fn callback_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
-// The Back presses since the last call.
-pub fn take() -> u32 {
-    PENDING.swap(0, Ordering::AcqRel)
-}
-
 #[cfg(target_os = "android")]
 mod android {
     use jni::objects::JClassLoader;
@@ -30,14 +23,11 @@ mod android {
     use jni::{NativeMethod, jni_sig, jni_str};
     use std::sync::OnceLock;
 
-    use winit::platform::android::activity::AndroidAppWaker;
-
-    pub static WAKER: OnceLock<AndroidAppWaker> = OnceLock::new();
+    pub static BACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
     extern "system" fn native_back(_: *mut jni::sys::JNIEnv, _: jni::sys::jclass) {
-        super::PENDING.fetch_add(1, super::Ordering::AcqRel);
-        if let Some(w) = WAKER.get() {
-            w.wake();
+        if let Some(back) = BACK.get() {
+            back();
         }
     }
 
