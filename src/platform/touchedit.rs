@@ -4,7 +4,7 @@ use super::overlay::label;
 use super::touch::{Control, Ctl, Screen, TouchConfig, TouchLayout, TouchSource};
 use crate::i18n::{self, Lang};
 use th08_render::gfx::{BlitOptions, SafeArea};
-use th08_ui::scene::{Arrow, Color, Dir, Face, Hit, Rect, Round, Scene, Text};
+use th08_ui::scene::{Arrow, Color, Dir, Face, Hit, Polygon, Rect, Ring, Round, Scene, Text};
 use th08_ui::text::Measure;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
@@ -138,7 +138,14 @@ impl TouchEdit {
             Rect::new(0.0, 0.0, w as f32 / scale, h as f32 / scale),
             Color::rgba(0, 0, 0, 90),
         );
-        round(&mut scene, safe, 0.0, Color::WHITE.fade(0.35), Some(scale));
+        scene.polygon(
+            quad(safe),
+            Color::rgba(0, 0, 0, 0),
+            Some(Ring {
+                color: Color::WHITE.fade(0.35),
+                width: scale,
+            }),
+        );
         scene.clipped(safe, |scene| {
             let controls = self.layout().controls(self.src.landscape());
             let moves = controls.iter().filter(|c| c.ctl == Ctl::Move);
@@ -170,23 +177,32 @@ impl TouchEdit {
         let shown = if c.visible { 1.0 } else { 0.35 };
         let a = (self.src.cfg.opacity * c.opacity).max(0.25) * shown;
         let zone = c.ctl == Ctl::Move;
-        let radius = if zone { 6.0 } else { w };
-        round(
-            scene,
-            r,
-            radius,
-            Color::WHITE.fade(a * if zone { 0.1 } else { 0.18 }),
-            None,
-        );
-        round(
-            scene,
-            r,
-            radius,
-            Color::WHITE.fade(a * if zone { 0.6 } else { 0.8 }),
-            Some(2.0 * scene.scale),
-        );
-        if self.selected == Some(c.ctl) {
-            round(scene, r, radius, ACCENT, Some(3.0 * scene.scale));
+        let selected = self.selected == Some(c.ctl);
+        if zone {
+            scene.polygon(
+                quad(r),
+                Color::WHITE.fade(a * 0.1),
+                Some(Ring {
+                    color: if selected {
+                        ACCENT
+                    } else {
+                        Color::WHITE.fade(a * 0.6)
+                    },
+                    width: (if selected { 3.0 } else { 2.0 }) * scene.scale,
+                }),
+            );
+        } else {
+            round(scene, r, w, Color::WHITE.fade(a * 0.18), None);
+            round(
+                scene,
+                r,
+                w,
+                Color::WHITE.fade(a * 0.8),
+                Some(2.0 * scene.scale),
+            );
+            if selected {
+                round(scene, r, w, ACCENT, Some(3.0 * scene.scale));
+            }
         }
         let label = label(lang, c.ctl, Screen::Play);
         let title = if c.visible {
@@ -843,6 +859,11 @@ fn control_tag(tag: u32) -> Option<Ctl> {
     Ctl::ALL.get(tag as usize).copied()
 }
 
+fn quad(r: Rect) -> Polygon {
+    let (x, y) = (r.x + r.w, r.y + r.h);
+    Polygon::Quad([[r.x, r.y], [x, r.y], [x, y], [r.x, y]])
+}
+
 fn round(scene: &mut Scene, rect: Rect, radius: f32, color: Color, stroke: Option<f32>) {
     scene.round(Round {
         rect,
@@ -949,6 +970,18 @@ mod tests {
 
     const MOVE: u32 = 0;
     const SHOT: u32 = 2;
+
+    #[test]
+    fn full_screen_move_zone_fits_the_scene_atlas() {
+        let size = (3840, 2160);
+        let mut edit = TouchEdit::new(TouchConfig::default());
+        edit.set_window(size, 1.0, SafeArea::default(), 1.0);
+        let mut prep = th08_ui::prepare::Prepare::new(4096);
+        let scene = edit.scene(Lang::En, &prep.shaper);
+        assert!(scene.hits.iter().any(|hit| hit.tag == MOVE));
+        prep.run(&scene, size);
+        assert_eq!(prep.dropped, 0);
+    }
 
     #[test]
     fn button_above_move_drags_in_window_pixels_and_pinch_only_scales() {

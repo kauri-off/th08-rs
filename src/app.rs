@@ -831,6 +831,9 @@ impl App {
         if g.safe != safe {
             log::info!("safe area {safe:?}");
             g.safe = safe;
+            if let Shell::Running(r) = &mut self.shell {
+                r.held_dirty = true;
+            }
             self.window().request_redraw();
         }
     }
@@ -1206,10 +1209,6 @@ impl App {
                     }
                     apply_live(r);
                 }
-                if let Some(l) = screen.take_layout() {
-                    self.setup.touch.layout = l.clone();
-                    save_layout(r, l);
-                }
                 if changed.is_some() {
                     self.sync_audio();
                 }
@@ -1245,7 +1244,12 @@ impl App {
                 if let WindowEvent::Resized(s) = ev {
                     gfx(&mut r.ctx).resize(s.width, s.height);
                 }
-                if screen.on_event(&window, &ev) {
+                let redraw = screen.on_event(&window, &ev);
+                if let Some(l) = screen.take_layout() {
+                    self.setup.touch.layout = l.clone();
+                    save_layout(r, l);
+                }
+                if redraw {
                     window.request_redraw();
                 }
             }
