@@ -1,16 +1,16 @@
 #!/bin/bash
-# usage: tools/batch_job NAME — the replay batch (ref500 + ref_b2) as a q job (kind batch, KIND= overrides); prints the ID.
+# usage: tools/batch_job NAME — run the replay batch for both sets.
 #        tools/batch_job run NAME — the job: builds session (profile TH08_BATCH_PROFILE, default release) once, runs
 # tools/batch_run on both sets with it into target/batch_NAME/, prints the regressed replays; exit 1 on a regression
 # or a missing replay. A run on a clean tree is recorded in devdata/batch_results (`SHA PASS|FAIL NAME TIME`).
 #        tools/batch_job due [REV…] — lists devdata/batch_due, or adds commits to it (check_level said batch-due).
-#        tools/batch_job train [--now] — with ≥ 3 due commits (or --now), one q job: the batch on master; PASS clears
+#        tools/batch_job train [--now] — with ≥ 3 due commits (or --now), the batch on master; PASS clears
 # the due list, FAIL bisects the due commits (a batch on each probe in a temporary worktree) and names the first bad one.
-# Keeps the newest 3 target/batch_* dirs. Env: J, TH08_BATCH_LIMIT (passed to tools/batch_run), KIND, TH08_BATCH_PROFILE (ship = the shipped packages' profile).
+# Keeps the newest 3 target/batch_* dirs. Env: J, TH08_BATCH_LIMIT (passed to tools/batch_run), TH08_BATCH_PROFILE (ship = the shipped packages' profile).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SETS="ref500 ref_b2"
-# From a worktree, the main checkout (its queue and devdata/).
+# From a worktree, locate the main checkout's devdata/.
 MAIN=$ROOT
 if [[ -f $ROOT/.git ]]; then
   g=$(sed -n 's/^gitdir: //p' "$ROOT/.git"); [[ $g == */.git/worktrees/* ]] && MAIN=${g%%/.git/worktrees/*}
@@ -48,9 +48,9 @@ case ${1:-} in
     done
     cat "$DUE"; exit 0 ;;
   train)
-    n=$( [[ -f $DUE ]] && grep -c . "$DUE" || echo 0)
+    n=$(if [[ -f $DUE ]]; then awk 'NF { ++n } END { print n + 0 }' "$DUE"; else echo 0; fi)
     if [[ ${2:-} != --now ]] && (( n < 3 )); then echo "batch train: $n due commit(s), runs at 3 (or --now)"; exit 0; fi
-    exec "$MAIN/tools/q" submit --kind "${KIND:-batch}" --label "b-train" -C "$MAIN" -- tools/batch_job _train ;;
+    exec "$ROOT/tools/batch_job" _train ;;
   _train)
     cd "$MAIN" || exit 2
     snap=$(mktemp); trap 'rm -f "$snap"' EXIT
@@ -89,16 +89,8 @@ case ${1:-} in
     exit 1 ;;
   run) ;;
   *)
-    n=$1
     source "$ROOT/re/tools/localenv.sh"
-    prog=()
-    for s in $SETS; do
-      x=$(wc -l < "$ROOT/tools/batch/$s.identical") || exit 2
-      [[ ${TH08_BATCH_LIMIT:-} =~ ^[1-9][0-9]*$ ]] && (( x > TH08_BATCH_LIMIT )) && x=$TH08_BATCH_LIMIT
-      prog+=(--progress "target/batch_$n/$s/rep/*.txt|$x")
-    done
-    head=$(git -C "$ROOT" rev-parse HEAD) || exit 2
-    exec "$MAIN/tools/q" submit --kind "${KIND:-batch}" --label "b-$n" -C "$ROOT" "${prog[@]}" -- tools/batch_job run "$n" "$head" ;;
+    set -- run "$1" ;;
 esac
 
 n=${2:-}; [[ -n $n ]] || usage
@@ -113,7 +105,6 @@ if [[ -n ${TH08_BATCH_REQUIRE_CLEAN:-} && -n $initial_status ]]; then
 fi
 T=${CARGO_TARGET_DIR:-$ROOT/target}
 O=$ROOT/target/batch_$n
-mkdir -p "$ROOT/target/queue"; touch "$ROOT/target/queue/batch.running"; trap 'rm -f "$ROOT/target/queue/batch.running"' EXIT
 P=${TH08_BATCH_PROFILE:-release}
 cargo build --profile "$P" --locked -p th08-tools --bin session || { echo "FAIL: build"; exit 2; }
 rm -rf "$O"; mkdir -p "$O"

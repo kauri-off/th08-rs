@@ -24,8 +24,6 @@ FULLRUN_TO=${FULLRUN_TO:-80000}
 # Default J: half the hardware threads (SMT gives no more), capped by MemAvailable / JOB_MB (measured item peak RSS ≤ 0.6 GB).
 JOB_MB=${JOB_MB:-1200}
 J=${J:-$(awk -v c="$(nproc)" -v m="$JOB_MB" '/^MemAvailable/ {j = int($2 / 1024 / m); if (j > c / 2) j = c / 2; if (j < 1) j = 1; print j}' /proc/meminfo)}
-# A replay batch (systemd unit th-b-*) grows after we start: leave it room (headless GPU allocs fail first).
-{ systemctl --user list-units 'th-b-*' --state=active --no-legend 2>/dev/null | grep -q . || [[ -e $ROOT/target/queue/batch.running ]]; } && (( J > 6 )) && J=6
 TIME=; [[ -x /usr/bin/time ]] && TIME=/usr/bin/time
 export TH08_DIR="${TH08_DIR:-${TH08_GAME_SRC:+$TH08_GAME_SRC/}}"
 export XDG_CONFIG_HOME=$ROOT/devdata/arch_cfg

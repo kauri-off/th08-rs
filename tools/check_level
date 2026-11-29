@@ -95,8 +95,8 @@ else echo light; fi
   echo "batch-due: $due; after landing: tools/batch_job due COMMIT (the batch train runs it)"
 grep -qE '^src/(launcher|platform/portmenu|theme|uicheck)|^crates/th08-tools/src/bin/uishots\.rs$' <<<"$files" &&
   echo "ui: uishots (layout check of the launcher / port-menu matrix; tools/check runs it)"
-grep -qE '^src/(app\.rs|menu_model\.rs|settings_store\.rs|platform/portmenu)|^tools/android/menu_check$' <<<"$files" &&
-  echo "emu: tools/android/menu_check (in-game menu, real touch; tools/check runs it as a second job)"
+grep -qE '^src/(app\.rs|menu_model\.rs|settings_store\.rs|platform/back\.rs|platform/portmenu)|^tools/android/menu_check$' <<<"$files" &&
+  echo "emu: tools/android/menu_check (Scene menu transitions; tools/check runs it after the main checks)"
 grep -q '^crates/th08-render/' <<<"$files" &&
   echo "pixels: hirescmp SRC --scale 1 --save OLD on the old build, --ref OLD on the new one (TH08_DIR, GPU); cargo test -p th08-render"
 exit 0

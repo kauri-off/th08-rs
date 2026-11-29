@@ -1,7 +1,7 @@
 #!/bin/bash
 # usage: tools/land BRANCH — lands an agent branch on master in this (main) checkout: fast-forward when it is based on
 #   master and its tree has a tools/check pass stamp at the level tools/check_level names; otherwise rebase it onto
-#   master in its worktree (stops on a conflict), run tools/check there (q job, waits) and fast-forward on PASS. Then
+#   master in its worktree (stops on a conflict), run tools/check there and fast-forward on PASS. Then
 #   removes the worktree and branch and prints the landed commits; a batch-level branch is appended to devdata/batch_due.
 #   Never pushes.  tools/land --setup: register the merge drivers of .gitattributes in the repo config (land does too).
 #   tools/land --selftest: ff, rebase, conflict, stale stamp and font driver cases in a throwaway repo.
@@ -32,7 +32,7 @@ stamp_ok() {
   [[ -f $f ]] || { echo "tools/land: no pass stamp for tree ${tree:0:12} (needs $need)"; return 1; }
   lv=$(sed -n 's/^level: //p' "$f")
   (( $(rank "$lv") >= $(rank "$need") )) || { echo "tools/land: stamp of tree ${tree:0:12} is $lv, needs $need"; return 1; }
-  if grep -q '^emu:' <<< "$requirements" && ! grep -qE '^emu: [0-9]{8}-[0-9]{6}-[a-f0-9]{4}$' "$f"; then
+  if grep -q '^emu:' <<< "$requirements" && ! grep -qE '^emu: (direct|[0-9]{8}-[0-9]{6}-[a-f0-9]{4})$' "$f"; then
     echo "tools/land: stamp of tree ${tree:0:12} has no emulator result"; return 1
   fi
   LEVEL=$lv
@@ -87,7 +87,7 @@ land() {
       [[ -z $status ]] || die "$wt has uncommitted or untracked files after rebase"
       stamp_ok "$br" "$wt" > /dev/null && continue
     fi
-    (cd "$wt" && tools/check --block "${br##*/}") || die "check failed; nothing landed"
+    (cd "$wt" && "${TH08_LAND_CHECK:-tools/check}" --block "${br##*/}") || die "check failed; nothing landed"
   done
   die "master kept moving; run tools/land $br again"
 }
@@ -164,6 +164,30 @@ selftest() {
   printf 'level: light\n' > "$R/devdata/checks/$(g "$T/wt-h" rev-parse 'HEAD^{tree}').pass"
   out=$("$R/tools/land" h)
   ok '[[ $out == *"is light, needs full"* && $out == *"h landed (full)"* ]]' "stamp below the needed level rejected"
+
+  wt e2
+  mkdir -p "$T/wt-e2/tools/android"
+  cat > "$T/wt-e2/tools/android/menu_check" <<'EOF'
+#!/bin/bash
+[[ $PROBE == 0 && $SCENE_SCROLL == 0 && $TH08_REQUIRE_DATA == 1 && $QEMU_PORT == 5884 ]] || exit 2
+mkdir -p devdata
+touch devdata/emulator-ran
+[[ -f devdata/emulator-pass ]]
+EOF
+  chmod +x "$T/wt-e2/tools/android/menu_check"
+  commit "$T/wt-e2" emulator
+  local emu_tree emu_stamp check_rc
+  emu_tree=$(g "$T/wt-e2" rev-parse 'HEAD^{tree}')
+  emu_stamp=$R/devdata/checks/$emu_tree.pass
+  check_rc=0
+  out=$(cd "$T/wt-e2" && QEMU_PORT=5884 PROBE=1 SCENE_SCROLL=1 tools/check emulator) || check_rc=$?
+  ok '[[ $check_rc == 1 && $out == *"main checks PASS"* && $out == *"FAIL: menu_check"* && -e $T/wt-e2/devdata/emulator-ran && ! -e $emu_stamp ]]' \
+    "emulator failure leaves the tree unstamped after main checks pass"
+  touch "$T/wt-e2/devdata/emulator-pass"
+  ok '(cd "$T/wt-e2" && QEMU_PORT=5884 TH08_CHECK_JOB=direct tools/check emulator) && grep -Fxq "tree: $emu_tree" "$emu_stamp" && grep -Fxq "emu: direct" "$emu_stamp"' \
+    "emulator success stamps the exact tree"
+  out=$("$R/tools/land" e2)
+  ok '[[ $out == *"e2 landed (light)"* && ! -d $T/wt-e2 ]]' "land accepts a direct emulator stamp"
 
   if [[ -n $font ]]; then
     wt f; sed -i 's/^z = .*/z = "語鬱"/' "$T/wt-f/i18n/ja.toml"; "$T/wt-f/tools/i18n_font_subset" > /dev/null; commit "$T/wt-f" f
