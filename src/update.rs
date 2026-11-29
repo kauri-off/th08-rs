@@ -41,7 +41,7 @@ impl Platform {
             Platform::Android => "-android-apk.apk",
             Platform::WindowsInstalled => "-windows-nsis.exe",
             Platform::WindowsPortable => "-windows-exe.exe",
-            Platform::Linux => "-linux-appimage.AppImage",
+            Platform::Linux => "-x86_64.AppImage",
         }
     }
 
@@ -178,7 +178,13 @@ pub fn parse_release(json: &str, platform: Platform) -> Option<Release> {
             ))
         })
     };
-    let asset = find(&|n| n.ends_with(platform.asset_suffix()));
+    let asset = find(&|n| n.ends_with(platform.asset_suffix())).or_else(|| {
+        if platform == Platform::Linux {
+            find(&|n| n.ends_with("-linux-appimage.AppImage"))
+        } else {
+            None
+        }
+    });
     let sums = find(&|n| n == "SHA256SUMS").map(|(_, url)| url);
     let (asset, download) = match asset {
         Some((name, url)) => (Some(name), url),
@@ -369,8 +375,9 @@ mod tests {
         "assets": [
             {"name": "th08-0.2.0-windows-exe.exe", "browser_download_url": "https://x/th08-0.2.0-windows-exe.exe"},
             {"name": "th08-0.2.0-windows-nsis.exe", "browser_download_url": "https://x/th08-0.2.0-windows-nsis.exe"},
-            {"name": "th08-0.2.0-linux-appimage.AppImage", "browser_download_url": "https://x/a.AppImage"},
-            {"name": "th08-0.2.0-linux-appimage.AppImage.zsync", "browser_download_url": "https://x/a.zsync"},
+            {"name": "th08-0.2.0-linux-appimage.AppImage", "browser_download_url": "https://x/legacy.AppImage"},
+            {"name": "TH08-0.2.0-x86_64.AppImage", "browser_download_url": "https://x/a.AppImage"},
+            {"name": "TH08-0.2.0-x86_64.AppImage.zsync", "browser_download_url": "https://x/a.zsync"},
             {"name": "th08-0.2.0-android-apk.apk", "browser_download_url": "https://x/a.apk"},
             {"name": "SHA256SUMS", "browser_download_url": "https://x/SHA256SUMS"}
         ]
@@ -405,7 +412,15 @@ mod tests {
         assert_eq!(apk.sums.as_deref(), Some("https://x/SHA256SUMS"));
         let rel = parse_release(REPLY, Platform::Linux).unwrap();
         assert_eq!(rel.version, "0.2.0");
+        assert_eq!(rel.asset.as_deref(), Some("TH08-0.2.0-x86_64.AppImage"));
         assert!(rel.page.ends_with("/v0.2.0"));
+        let legacy = REPLY.replace("TH08-0.2.0-x86_64.AppImage", "ignored");
+        let rel = parse_release(&legacy, Platform::Linux).unwrap();
+        assert_eq!(rel.download, "https://x/legacy.AppImage");
+        assert_eq!(
+            rel.asset.as_deref(),
+            Some("th08-0.2.0-linux-appimage.AppImage")
+        );
         let bare = r#"{"tag_name": "v0.2.0", "html_url": "https://p", "assets": []}"#;
         let b = parse_release(bare, Platform::Linux).unwrap();
         assert_eq!(

@@ -187,8 +187,9 @@ Packages build with the `ship` cargo profile (release plus fat LTO and one codeg
 unchanged), and the web bundle goes through a pinned `wasm-opt -O`. Android dev / debug APKs carry the channel in
 their name (`th08-<version>-android-apk-dev.apk`); only the release channel gets the plain name.
 With `TH08_RELEASE_TAG` set (the release workflow) and no game data, the AppImage embeds the update information
-`gh-releases-zsync|kauri-off|th08-rs|latest|th08-*-linux-appimage.AppImage.zsync` and gets a `.zsync` beside it,
+`gh-releases-zsync|kauri-off|th08-rs|latest|TH08-*-x86_64.AppImage.zsync` and gets a `.zsync` beside it,
 so AppImageUpdate and AppImage managers can update it from the latest release; local builds carry none.
+The release also publishes the same `.zsync` under the old name so existing AppImages can find the new file.
 
 Versions come from git; nothing is edited by hand:
 
