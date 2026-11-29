@@ -20,8 +20,7 @@ const RUNTIME: (&str, &str) = (
 );
 const WIN_GNU: &str = "x86_64-pc-windows-gnu";
 // AppImageUpdate / AppImage managers read this from the release AppImage and fetch the .zsync asset beside it.
-const UPDATE_INFO: &str =
-    "gh-releases-zsync|kauri-off|th08-rs|latest|th08-*-linux-appimage.AppImage.zsync";
+const UPDATE_INFO: &str = "gh-releases-zsync|kauri-off|th08-rs|latest|TH08-*-x86_64.AppImage.zsync";
 
 // Dist build of the th08 binary; `triple` None = host.
 fn build_th08(triple: Option<&str>) -> Result<PathBuf> {

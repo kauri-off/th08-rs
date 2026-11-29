@@ -153,11 +153,11 @@ fn dist(a: &DistArgs) -> Result<()> {
         Some(Channel::Release) => String::new(),
         c => format!("-{}", c.unwrap_or(Channel::Dev).name()),
     };
-    let name = format!(
-        "th08-{}-{}{channel}{suffix}",
-        util::version()?,
-        a.target.name()
-    );
+    let version = util::version()?;
+    let name = match a.target {
+        Target::LinuxAppimage => format!("TH08-{version}{suffix}-x86_64"),
+        target => format!("th08-{version}-{}{channel}{suffix}", target.name()),
+    };
     let game = assets::prepare(a, &local, &name)?;
     let out = match &a.out {
         Some(p) => util::absolute(p),

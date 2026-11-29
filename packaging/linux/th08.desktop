@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=th08
+Name=TH08
 GenericName=Touhou 8 port
 Comment=Clean-room reimplementation of Touhou 8: Imperishable Night (needs your own copy of the game)
 Exec=th08

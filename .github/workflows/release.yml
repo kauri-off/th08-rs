@@ -129,8 +129,8 @@ jobs:
         with:
           name: th08-linux
           path: |
-            target/dist/th08-*-linux-appimage.AppImage
-            target/dist/th08-*-linux-appimage.AppImage.zsync
+            target/dist/TH08-*-x86_64.AppImage
+            target/dist/TH08-*-x86_64.AppImage.zsync
           if-no-files-found: error
 
   android:
@@ -263,15 +263,21 @@ jobs:
           pattern: th08-*
           merge-multiple: true
       - name: SHA256SUMS
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           cd dist
           shopt -s nullglob
-          pkgs=(*-windows-exe.exe *-windows-nsis.exe *-linux-appimage.AppImage *-linux-appimage.AppImage.zsync
-            *-android-apk.apk)
+          version=${TAG#v}
+          image="TH08-$version-x86_64.AppImage"
+          pkgs=(*-windows-exe.exe *-windows-nsis.exe "$image" "$image.zsync" *-android-apk.apk)
           if [[ ${#pkgs[@]} != 5 || $(ls | wc -l) != 5 ]]; then
             echo "::error::expected exactly the five release files, got: $(ls)"
             exit 1
           fi
+          legacy="th08-$version-linux-appimage.AppImage.zsync"
+          cp -- "$image.zsync" "$legacy"
+          pkgs+=("$legacy")
           sha256sum "${pkgs[@]}" > SHA256SUMS
           cat SHA256SUMS
       # Users check a download with `gh attestation verify FILE -R <owner>/<repo>`.
