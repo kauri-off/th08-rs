@@ -26,6 +26,9 @@ From your Imperishable Night folder take:
 If you have repacked files (`th08.pak`, `thbgm.pak`, see [arch/ASSETS_FORMAT.md](arch/ASSETS_FORMAT.md)), they work
 in place of the `.dat` files. File names are matched in any letter case.
 
+`th08.dat` must be from version 1.00d. The retail version on the original CD starts at 1.00b, so patch the game to
+1.00d before copying its files.
+
 ## Where to put them
 
 ### Windows and Linux
