@@ -120,7 +120,7 @@ pub const UI: &[(&str, &str)] = &[
     ),
     ("game_folder", "Game folder:"),
     ("browse", "Browse…"),
-    ("folder_hint", "folder with th08.dat or th08.pak"),
+    ("folder_hint", "folder with th08.dat or th08.pak (1.00d)"),
     ("bundled", "bundled"),
     (
         "bundled_note",
@@ -143,6 +143,10 @@ pub const UI: &[(&str, &str)] = &[
     (
         "err_missing",
         "The game files were not found: choose the folder that holds th08.dat and thbgm.dat.",
+    ),
+    (
+        "err_version",
+        "Use unmodified files from Imperishable Night 1.00d. If you have an older version, update the game and select its files again.",
     ),
     (
         "err_damaged",

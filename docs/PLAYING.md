@@ -26,8 +26,9 @@ From your Imperishable Night folder take:
 If you have repacked files (`th08.pak`, `thbgm.pak`, see [arch/ASSETS_FORMAT.md](arch/ASSETS_FORMAT.md)), they work
 in place of the `.dat` files. File names are matched in any letter case.
 
-`th08.dat` must be from version 1.00d. The retail version on the original CD starts at 1.00b, so patch the game to
-1.00d before copying its files.
+Use an unmodified `th08.dat` from **Imperishable Night 1.00d**. If you have an older version, apply the
+[official update](https://www16.big.or.jp/~zun/html/th08dl.html) to your original installation, then select the
+updated files in the launcher. The 1.00b CD version can be updated directly to 1.00d.
 
 ## Where to put them
 

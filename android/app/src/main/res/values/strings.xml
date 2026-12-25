@@ -31,7 +31,7 @@
   <string name="import_done">Game files imported.</string>
   <string name="import_cancelled">Import cancelled; nothing was changed.</string>
   <string name="import_wrong_file">Not the right file: %s</string>
-  <string name="import_version">This th08.dat is from a different version of the game or was modified. Pick the files of an unmodified Imperishable Night.</string>
+  <string name="import_version">Use unmodified files from Imperishable Night 1.00d. If you have an older version, update the original game to 1.00d and import its files again.</string>
   <string name="import_no_space">Not enough free space on this device.</string>
   <string name="import_no_space_mb">Not enough free space: free up about %d MB and try again.</string>
   <string name="import_failed">Import failed: %s</string>
@@ -167,7 +167,7 @@
   <string name="home_best">Best score</string>
   <string name="home_time">Play time</string>
   <string name="home_last">Last run</string>
-  <string name="data_need">Import your th08.dat and thbgm.dat to play.</string>
+  <string name="data_need">Import th08.dat and thbgm.dat from Imperishable Night 1.00d to play.</string>
   <string name="last_failed_details">Details</string>
   <string name="stats_tab_overview">Overview</string>
   <string name="stats_tab_cards">Spell cards</string>

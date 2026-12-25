@@ -183,7 +183,9 @@ fn prefill_bundled(s: &mut Settings, bundled: impl FnOnce() -> Option<PathBuf>) 
 fn error_cause(lang: Lang, msg: &str) -> &'static str {
     let m = msg.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
-    let key = if has(&["os error 2)", "no such file", "cannot find", "not found"]) {
+    let key = if m.contains(th08_core::scoredat::VER_LIST_NAME) && m.contains("not in archive") {
+        "err_version"
+    } else if has(&["os error 2)", "no such file", "cannot find", "not found"]) {
         "err_missing"
     } else if has(&[
         "os error 13",
@@ -1900,6 +1902,25 @@ pub fn check_frame(
 mod tests {
     use super::*;
     use crate::settings::{Audience, ENTRIES, Group};
+
+    #[test]
+    fn startup_error_guidance() {
+        let missing_version = th08_formats::archive::ArchiveError::NotFound(
+            th08_core::scoredat::VER_LIST_NAME.into(),
+        );
+        for lang in Lang::ALL {
+            for (msg, key) in [
+                (missing_version.to_string(), "err_version"),
+                ("thbgm.fmt not in archive".into(), "err_damaged"),
+                ("not a PBGZ archive".into(), "err_damaged"),
+                ("th08.dat not found".into(), "err_missing"),
+                ("permission denied".into(), "err_denied"),
+            ] {
+                assert_eq!(error_cause(lang, &msg), i18n::ui(lang, key));
+            }
+            assert!(i18n::ui(lang, "err_version").contains("1.00d"));
+        }
+    }
 
     fn game_dir(root: &Path, name: &str) -> PathBuf {
         let d = root.join(name);

@@ -29,7 +29,7 @@
   <string name="import_done">ゲームファイルをインポートしました。</string>
   <string name="import_cancelled">インポートを中止しました。何も変更されていません。</string>
   <string name="import_wrong_file">正しいファイルではありません: %s</string>
-  <string name="import_version">この th08.dat は別のバージョンのゲームのものか、改変されています。改変していない東方永夜抄のファイルを選んでください。</string>
+  <string name="import_version">東方永夜抄 1.00d の改変していないファイルが必要です。古いバージョンの場合は、元のゲームを 1.00d に更新してから、もう一度ファイルを選んでください。</string>
   <string name="import_no_space">空き容量が足りません。</string>
   <string name="import_no_space_mb">空き容量が足りません: 約 %d MB を空けてから再度お試しください。</string>
   <string name="import_failed">インポートに失敗しました: %s</string>
@@ -164,7 +164,7 @@
   <string name="home_best">ベストスコア</string>
   <string name="home_time">プレイ時間</string>
   <string name="home_last">前回のプレイ</string>
-  <string name="data_need">プレイするには th08.dat と thbgm.dat をインポートしてください。</string>
+  <string name="data_need">東方永夜抄 1.00d の th08.dat と thbgm.dat をインポートしてください。</string>
   <string name="last_failed_details">詳細</string>
   <string name="stats_tab_overview">概要</string>
   <string name="stats_tab_cards">スペルカード</string>

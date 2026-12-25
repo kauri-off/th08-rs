@@ -11,7 +11,7 @@ pub mod import;
 pub enum Error {
     #[error("{0}")]
     NotGameData(String),
-    #[error("th08.dat is a different version of the game: {} entries differ ({})", .0.len(), .0.join(", "))]
+    #[error("Use unmodified data from Imperishable Night 1.00d: {} entries differ ({})", .0.len(), .0.join(", "))]
     Version(Vec<String>),
     #[error("not enough free space")]
     NoSpace,

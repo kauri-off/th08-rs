@@ -14,8 +14,9 @@ the game: the port reads `th08.dat` and `thbgm.dat` from it.
    `.AppImage` for Linux (`chmod +x`, then run), the `.apk` for Android. No install needed in the
    [browser](https://kauri-off.github.io/th08-rs/).
 2. **Take from your own copy of the game** `th08.dat` and `thbgm.dat` (or `th08.pak` / `thbgm.pak` if you have
-   them). `th08.dat` must be from version 1.00d. The retail version on the original CD starts at 1.00b, so patch the
-   game to 1.00d before copying its files. The port contains no game data: you must own Touhou 8.
+   them). Use **version 1.00d**. If you have an older version, such as 1.00b on CD, apply the
+   [official update](https://www16.big.or.jp/~zun/html/th08dl.html) before copying the files.
+   The port contains no game data: you must own Touhou 8.
 3. **Put them where the port looks:**
    - Windows / Linux: nothing to copy; pick your game folder in the launcher on the first start.
    - Android: in the launcher, tap **Import game files** and pick `th08.dat` and `thbgm.dat`; the app converts them

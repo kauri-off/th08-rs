@@ -29,7 +29,7 @@
   <string name="import_done">Файлы игры импортированы.</string>
   <string name="import_cancelled">Импорт отменён; ничего не изменено.</string>
   <string name="import_wrong_file">Не тот файл: %s</string>
-  <string name="import_version">Этот th08.dat от другой версии игры или изменён. Выберите файлы неизменённой Imperishable Night.</string>
+  <string name="import_version">Нужны неизменённые файлы Imperishable Night 1.00d. Если у вас более ранняя версия, обновите оригинальную игру до 1.00d и снова выберите её файлы.</string>
   <string name="import_no_space">Недостаточно свободного места.</string>
   <string name="import_no_space_mb">Недостаточно места: освободите около %d МБ и попробуйте снова.</string>
   <string name="import_failed">Ошибка импорта: %s</string>
@@ -163,7 +163,7 @@
   <string name="home_best">Лучший счёт</string>
   <string name="home_time">Время игры</string>
   <string name="home_last">Последний забег</string>
-  <string name="data_need">Чтобы играть, импортируйте th08.dat и thbgm.dat.</string>
+  <string name="data_need">Импортируйте th08.dat и thbgm.dat из Imperishable Night 1.00d.</string>
   <string name="last_failed_details">Подробнее</string>
   <string name="stats_tab_overview">Обзор</string>
   <string name="stats_tab_cards">Карты</string>
