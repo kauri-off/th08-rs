@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Exercise the change planner and its stamp rules in an isolated offline workspace."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+tools = Path(__file__).resolve().parent
+
+
+def run(*cmd, success=True, **env):
+    result = subprocess.run(cmd, text=True, capture_output=True, env={**os.environ, **env})
+    if (result.returncode == 0) != success:
+        raise RuntimeError(f"{cmd}: {result.stdout} {result.stderr}")
+    return result.stdout.strip()
+
+
+def git(*args):
+    return run("git", *args)
+
+
+def commit():
+    git("add", "-A")
+    git("commit", "-qm", "test")
+    return git("rev-parse", "HEAD")
+
+
+def write(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def expect(level, *flags, revs=()):
+    plan = run("tools/check_level", *revs)
+    if plan.splitlines()[0] != level or not all(f in plan for f in flags):
+        raise RuntimeError(f"wanted {level} {flags}, got {plan}")
+    print("ok", level, *flags)
+
+
+def check():
+    git("init", "-qb", "master")
+    git("config", "user.name", "test")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "commit.gpgsign", "false")
+    write(".gitignore", "/target/\n/devdata/\n")
+    for f in ("check", "check_level", "check_inputs.py", "doc_links"):
+        Path("tools").mkdir(exist_ok=True)
+        shutil.copy(tools / f, "tools")
+    manifest = '[package]\nname = "th08"\nversion = "1.0.0"\nedition = "2024"\n[workspace]\nmembers = ["crates/th08-core","crates/th08-formats","crates/th08-out","crates/extra"]\n'
+    write("Cargo.toml", manifest)
+    write("src/lib.rs", "")
+    for name in ("th08-core", "th08-formats", "th08-out", "extra"):
+        write(f"crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\nversion = "1.0.0"\nedition = "2024"\n')
+        write(f"crates/{name}/src/lib.rs", "")
+    run("cargo", "generate-lockfile", "--offline")
+    base = commit()
+    git("switch", "-qc", "changes")
+    for path, want in [
+        ("README.ru.md", ("docs",)),
+        ("i18n/ja.toml", ("targeted", "i18n:", "ui:")),
+        ("src/launcher/screen.rs", ("targeted", "launcher:", "ui:")),
+        ("android/app/src/main/java/org/th08/port/GameDocuments.kt", ("targeted", "android:", "import:", "emu: import_check")),
+        ("android/app/src/main/res/values/strings.xml", ("targeted", "android:", "emu: import_check")),
+        ("src/translations/local.rs", ("targeted", "import:", "emu: import_check")),
+        ("src/app.rs", ("light", "emu: menu_check")),
+        ("crates/th08-render/src/gfx.rs", ("full", "pixels:")),
+        ("crates/th08-core/src/game.rs", ("batch",)),
+        ("crates/th08-formats/src/archive.rs", ("batch",)),
+        (".cargo/config.toml", ("batch",)),
+        ("rust-toolchain.toml", ("batch",)),
+        ("tools/batch_run", ("batch",)),
+    ]:
+        write(path, "change")
+        expect(*want)
+        Path(path).unlink()
+    write("README.md", "[wrong](missing.md)\n")
+    run("tools/check", "--quick", success=False)
+    bad = commit()
+    run("tools/check", "broken-doc", success=False)
+    write("README.md", "[ok](Cargo.toml)\n")
+    commit()
+    run("tools/check", "--ci", base)
+    if list(Path('devdata/checks').glob('*.pass')):
+        raise RuntimeError("quick checks must not stamp a tree")
+    run("tools/check", "docs")
+    expect("docs", revs=(base, bad))
+    write("crates/th08-core/src/lib.rs", "// docs\n")
+    expect("full")
+    parent = commit()
+    run("tools/check", "parent", TH08_CHECK_FAKE="1")
+    git("branch", "-f", "master", parent)
+    write("Cargo.toml", manifest.replace("1.0.0", "1.0.1"))
+    run("cargo", "generate-lockfile", "--offline")
+    bump = commit()
+    expect("full", "version:", revs=(parent, bump))
+    if not run("tools/check_level", parent, bump, TH08_CHECK_FAKE="1").startswith("version\n"):
+        raise RuntimeError("verified parent must allow version-only")
+    if run("tools/check_level", parent, bump, TH08_CHECK_FAKE="1", RUSTFLAGS="-Copt-level=1").startswith("version\n"):
+        raise RuntimeError("toolchain change must invalidate the parent")
+    write("src/lib.rs", "change")
+    expect("full", "version:", revs=(parent,))
+    git("restore", "src/lib.rs")
+    git("switch", "-qc", "deps", parent)
+    write("Cargo.toml", manifest + '[dependencies]\nextra = {path="crates/extra"}\n')
+    run("cargo", "generate-lockfile", "--offline")
+    deps = commit()
+    expect("light", "batch-due:", "deps:", revs=(parent, deps))
+    with Path("crates/th08-core/Cargo.toml").open("a") as out:
+        out.write('[dependencies]\nextra = {path="../extra"}\n')
+    run("cargo", "generate-lockfile", "--offline")
+    expect("batch")
+    expect("light", "batch-due:", revs=(parent, deps))
+    run("tools/check_level", "--stamp", parent, deps, success=False)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    os.chdir(tmp)
+    for key in ("TH08_CHECK_FAKE", "GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"):
+        os.environ.pop(key, None)
+    check()
+print("check policy tests passed")

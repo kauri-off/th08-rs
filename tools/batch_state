@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Share replay coverage between landing, the train and the release gate."""
+import fcntl
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+from check_inputs import git, inputs, main_dir
+
+state = main_dir() / "devdata"
+due = state / "batch_due"
+results = state / "batch_results"
+
+
+def ancestor(a, b):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", a, b], stderr=subprocess.DEVNULL).returncode == 0
+
+
+def covering(head):
+    if not results.exists():
+        return None
+    latest = None
+    for line in results.read_text().splitlines():
+        row = line.split()
+        if not row or not ancestor(row[0], head):
+            continue
+        if latest is None or ancestor(latest[0], row[0]) or row[1:2] != ["PASS"]:
+            latest = row
+    if not latest or len(latest) != 5 or latest[1] != "PASS":
+        return None
+    sha = latest[0]
+    if sha != head:
+        plan = subprocess.check_output(["tools/check_level", sha, head], text=True)
+        if plan.startswith("batch\n") or "batch-due:" in plan:
+            return None
+    if inputs("batch") != latest[4]:
+        return None
+    return sha
+
+
+def save(lines):
+    tmp = due.with_suffix(".tmp")
+    tmp.write_text("".join(line + "\n" for line in lines))
+    tmp.replace(due)
+
+
+def run(op, *args):
+    lines = [x for x in due.read_text().splitlines() if x.strip()] if due.exists() else []
+    if op == "record":
+        sha, result, name, identity = args
+        with results.open("a") as out:
+            print(sha, result, name, int(time.time()), identity, file=out)
+        if result == "PASS":
+            save([line for line in lines if not ancestor(line.split()[0], sha)])
+        return
+    if op == "due":
+        for rev in args:
+            sha = git("rev-parse", "--verify", rev + "^{commit}")
+            if not any(x.startswith(sha + " ") for x in lines):
+                lines.append(git("log", "-1", "--format=%H %s", sha))
+        if args:
+            save(lines)
+    head = git("rev-parse", "master" if op == "train" else "HEAD")
+    if git("status", "--porcelain") or head != git("rev-parse", "HEAD"):
+        if op == "gate":
+            sys.exit("release_gate: REFUSED: checkout is dirty")
+        verified = None
+    else:
+        try:
+            verified = covering(head)
+        except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as err:
+            print(f"batch: cannot verify inputs: {err}", file=sys.stderr)
+            verified = None
+    if verified:
+        remaining = [line for line in lines if not ancestor(line.split()[0], verified)]
+        if len(remaining) != len(lines):
+            save(remaining)
+        lines = remaining
+    if op == "due":
+        print("\n".join(lines) or "batch_due: empty")
+        return
+    if op == "gate" and lines:
+        sys.exit("release_gate: REFUSED: uncovered commits\n" + "\n".join(lines))
+    if not verified:
+        if op == "gate":
+            sys.exit("release_gate: REFUSED: no compatible full PASS covers HEAD")
+        sys.exit(1)
+    print(f"{'release_gate: ok' if op == 'gate' else 'batch: reused'} (batch PASS on {verified[:12]})")
+
+
+state.mkdir(exist_ok=True)
+with (state / "batch.lock").open('a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    run(*sys.argv[1:])

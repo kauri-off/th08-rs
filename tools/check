@@ -1,112 +1,234 @@
-#!/bin/bash
-# usage: tools/check NAME — check the committed tree and record a pass stamp.
-set -u
-TOOLS=$(cd "$(dirname "$0")" && pwd)
-SELF=$TOOLS/check
-W=$(git rev-parse --show-toplevel 2> /dev/null) || { echo "tools/check: not in a git work tree"; exit 2; }
-MAIN=$(cd "$(git -C "$W" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
-cd "$W" || exit 2
+#!/usr/bin/env python3
+"""Check a committed change and stamp its exact plan. Retry a failed run with --retry DIR."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
 
-# Writes the stamp once the main job and, when one was asked for, the emulator job have both passed.
-promote() (
-  local f=$1 run=$2 part=$3
-  flock -x 9 || exit 2
-  cat > "$run/$part.tmp" && mv "$run/$part.tmp" "$run/$part" || exit 2
-  [[ -f $run/main && ( ! -f $run/needs_emu || -f $run/emu ) ]] || exit 0
-  cat "$run/main" - <<< "emu: $(cat "$run/emu" 2> /dev/null || echo none)" > "$run/stamp" || exit 2
-  mv "$run/stamp" "$f" || exit 2
-  echo "== stamp $f"
-) 9>"$2/lock"
+sys.dont_write_bytecode = True
+from check_inputs import git, main_dir
 
-clean() {
-  local status
-  status=$(git status --porcelain) && [[ -z $status ]]
-}
-rank() { case $1 in light) echo 1 ;; full) echo 2 ;; batch) echo 3 ;; *) echo 0 ;; esac; }
+root = Path(__file__).resolve().parents[1]
+os.chdir(root)
+checks = main_dir() / "devdata/checks"
+checks.mkdir(parents=True, exist_ok=True)
+head = git("rev-parse", "HEAD")
+tree = git("rev-parse", "HEAD^{tree}")
+stamp = checks / (tree + ".pass")
+if os.getenv("J"):
+    os.environ["CARGO_BUILD_JOBS"] = os.environ["J"]
 
-if [[ ${1:-} == emu || ${1:-} == run ]]; then
-  if [[ $1 == emu ]]; then head=$2 run=$4; else head=$3 run=$5; fi
-  [[ $(cat "$run/head" 2> /dev/null) == "$head" ]] || { echo "FAIL: check run does not match $head"; exit 2; }
-  clean && [[ $(git rev-parse HEAD) == "$head" ]] || { echo "FAIL: $W changed since the check was prepared"; exit 1; }
-  [[ -n ${J:-} ]] && export CARGO_BUILD_JOBS=$J
-fi
 
-if [[ ${1:-} == emu ]]; then
-  name=$3
-  env PROBE=0 SCENE_SCROLL=0 TH08_REQUIRE_DATA=1 tools/android/menu_check "$run/device" || { echo "== check $name: FAIL: menu_check"; exit 1; }
-  clean && [[ $(git rev-parse HEAD) == "$head" ]] || { echo "FAIL: $W changed during the check"; exit 1; }
-  f=$MAIN/devdata/checks/$(git rev-parse "$head^{tree}").pass
-  promote "$f" "$run" emu <<< "${TH08_CHECK_JOB:-direct}" || exit 2
-  echo "== check $name: menu_check PASS"
-  exit 0
-fi
+def require(condition, reason):
+    if not condition:
+        sys.exit("tools/check: " + reason)
 
-if [[ ${1:-} == run ]]; then
-  level=$2 name=$4
-  step() { echo "== $*"; "$@" || { echo "== check $name: FAIL: $*"; exit 1; }; }
-  if [[ -n ${TH08_CHECK_FAKE:-} ]]; then
-    # Selftest stand-in for the cargo steps.
-    step test ! -e CHECK_FAIL
-  else
-    step cargo fmt --all --check
-    step cargo clippy -q --locked --workspace --all-targets -- -D warnings
-    step cargo clippy -q --locked --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
-    step cargo deny check
-    step python3 tools/spec_refs.py
-    step tools/core_deps
-    step tools/emit_rule
-    step tools/doc_pointers
-    if "$W/tools/check_level" "$(git merge-base master "$head")" "$head" | grep -q '^ui:'; then
-      step env -u TH08_DIR cargo run -q --locked -p th08-tools --bin uishots
-    fi
-    if [[ $level == light ]]; then
-      step env -u TH08_DIR -u TH08_REQUIRE_DATA cargo test -q --locked --workspace
-    else
-      step tools/arch_check run "$MAIN/devdata/arch_ref"
-    fi
-  fi
-  clean && [[ $(git rev-parse HEAD) == "$head" ]] || { echo "FAIL: $W changed during the check"; exit 1; }
-  tree=$(git rev-parse "$head^{tree}")
-  mkdir -p "$MAIN/devdata/checks"
-  f=$MAIN/devdata/checks/$tree.pass
-  { echo "level: $level"; echo "tree: $tree"; echo "head: $head"; echo "branch: $(git branch --show-current)"
-    echo "name: $name"; echo "jobs: ${TH08_CHECK_JOB:-direct}"; echo "time: $(date -Is)"; if [[ $level == batch ]]; then echo "batch_due: yes"; fi
-  } | promote "$f" "$run" main || exit 2
-  echo "== check $name: main checks PASS ($level)"
-  exit 0
-fi
 
-prepare=
-case ${1:-} in
-  --prepare) prepare=1; shift ;;
-  --block) shift ;;
-esac
-name=${1:-}
-[[ -n $name && $name != -* ]] || { sed -n 2p "$0"; exit 2; }
-clean || { echo "tools/check: uncommitted or untracked files in $W; commit first (the stamp describes a commit):"; git status --short | head; exit 2; }
-head=$(git rev-parse HEAD); tree=$(git rev-parse "HEAD^{tree}")
-git merge-base --is-ancestor master HEAD ||
-  echo "tools/check: note: not based on current master" >&2
-requirements=$("$W/tools/check_level" "$(git merge-base master HEAD)" "$head") || exit 2
-level=$(head -1 <<< "$requirements")
-want_emu=
-grep -q '^emu:' <<< "$requirements" && want_emu=1
-case $level in light | full | batch) ;; *) echo "tools/check: check_level said '$level'"; exit 2 ;; esac
-f=$MAIN/devdata/checks/$tree.pass
-if [[ -f $f ]] && (( $(rank "$(sed -n 's/^level: //p' "$f")") >= $(rank "$level") )) &&
-  { [[ -z $want_emu ]] || grep -qE '^emu: (direct|[0-9]{8}-[0-9]{6}-[a-f0-9]{4})$' "$f"; }; then
-  echo "tools/check: tree $tree already passed: $f" >&2; exit 0
-fi
-echo "tools/check: $name at ${head:0:12}, level $level" >&2
-mkdir -p "$(dirname "$f")" || exit 2
-run=$(mktemp -d "$MAIN/devdata/checks/run.XXXXXXXX") || exit 2
-printf '%s\n' "$head" > "$run/head" || exit 2
-[[ -z $want_emu ]] || : > "$run/needs_emu" || exit 2
-if [[ -n $prepare ]]; then
-  printf '%s\n' "$level" "$head" "$run" "${want_emu:-0}"
-  exit
-fi
-"$SELF" run "$level" "$head" "$name" "$run" || exit
-if [[ -n $want_emu ]]; then
-  QEMU_PORT=${QEMU_PORT:-5584} "$SELF" emu "$head" "$name" "$run"
-fi
+def clean():
+    require(not git("status", "--porcelain") and git("rev-parse", "HEAD") == head, "checkout changed or dirty")
+
+
+def step(label, *cmd):
+    if selected and label not in selected:
+        return
+    seen.add(label)
+    if label in passed:
+        print("== already passed", label, flush=True)
+        return
+    print("==", *cmd, flush=True)
+    t = time.monotonic()
+    result = subprocess.run(cmd)
+    duration = round(time.monotonic() - t, 3)
+    with (run / "steps.jsonl").open("a") as log:
+        print(json.dumps(dict(step=label, seconds=duration, rc=result.returncode, command=cmd)), file=log)
+    if result.returncode:
+        print(f"== check {name}: FAIL: {label} ({duration}s)", flush=True)
+        if not quick:
+            print(f"Retry unchanged checkout with tools/check --retry {run}", file=sys.stderr)
+        sys.exit(1)
+    print(f"== {label} PASS ({duration}s)", flush=True)
+
+
+def validate_docs():
+    step("docs", "git", "diff", "--check", *revs)
+    step("links", "tools/doc_links", *revs)
+
+
+def main_checks():
+    if os.getenv("TH08_CHECK_FAKE"):
+        step("stand-in", "test", "!", "-e", "CHECK_FAIL")
+        return
+    if level == "docs" or "docs" in flags:
+        validate_docs()
+        if level == "docs":
+            return
+    if "version" in flags:
+        step("version", "tools/version_check", base)
+        if level == "version":
+            step("version-tests", "cargo", "test", "-q", "--locked", "-p", "xtask", "util::tests")
+            step("update-tests", "cargo", "test", "-q", "--locked", "-p", "th08", "--lib", "update::tests::")
+            return
+    if "deps" in flags:
+        step("audit", "cargo", "deny", "check")
+        step("compile", "cargo", "check", "--locked", "--workspace", "--lib")
+    if "policy" in flags:
+        step("batch-policy", "tools/test_batch")
+        step("check-policy", "tools/test_checks")
+        step("land-policy", "tools/land", "--selftest")
+    if level == "targeted" or (quick and (not selected or selected.intersection({"targeted", "repack"}))):
+        if "rust" in flags:
+            step("fmt", "cargo", "fmt", "--all", "--check")
+        tests = []
+        if "launcher" in flags:
+            tests += ["launcher::", "theme::", "uicheck::"]
+        if "i18n" in flags:
+            tests.append("i18n::")
+        if "import" in flags:
+            tests += ["translations::", "packs::", "saves::", "replays::", "startup_error_guidance"]
+        if tests:
+            step("targeted", "cargo", "test", "-q", "--locked", "-p", "th08", "--lib", "--", *tests)
+        if "import" in flags:
+            step("repack", "cargo", "test", "-q", "--locked", "-p", "th08-repack")
+        if quick and not (tests or "android" in flags or "deps" in flags or "policy" in flags or "version" in flags):
+            step("compile", "cargo", "check", "--locked", "--workspace", "--lib")
+    else:
+        step("fmt", "cargo", "fmt", "--all", "--check")
+        if "deps" not in flags:
+            step("audit", "cargo", "deny", "check")
+        for target in [[], ["--target", "x86_64-pc-windows-gnu"]]:
+            step("clippy-windows" if target else "clippy", "cargo", "clippy", "-q", "--locked",
+                 "--workspace", "--all-targets", *target, "--", "-D", "warnings")
+        step("spec-refs", "python3", "tools/spec_refs.py")
+        for rule in ("core_deps", "emit_rule", "doc_pointers"):
+            step(rule, "tools/" + rule)
+    if "ui" in flags and (not quick or selected or level == "targeted"):
+        step("ui", "env", "-u", "TH08_DIR", "cargo", "run", "-q", "--locked", "-p", "th08-tools", "--bin", "uishots")
+    if "android" in flags and (not quick or selected or level == "targeted"):
+        step("jvm", "tools/android/jvm_check")
+    if quick and not selected:
+        return
+    if level == "light":
+        step("tests", "env", "-u", "TH08_DIR", "-u", "TH08_REQUIRE_DATA", "cargo", "test", "-q", "--locked", "--workspace")
+    if level in ("full", "batch") or "deps" in flags:
+        step("wasm", "cargo", "check", "-q", "--locked", "--release", "--workspace", "--lib", "--target", "wasm32-unknown-unknown")
+        step("android", "tools/android_check")
+    if "math" in flags:
+        step("fmath", "tools/fmath_xplat/run.sh")
+    if level in ("full", "batch"):
+        step("build", "cargo", "build", "--locked", "--release", "--workspace")
+        step("data-tests", "tools/arch_check", "test")
+        step("compare", "tools/arch_check", "compare", str(checks.parent / "arch_ref"))
+
+
+def publish(part):
+    clean()
+    with (run / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        (run / part).write_text(os.environ.get("TH08_CHECK_JOB", "direct"))
+        if not (run / "main").exists() or (devices and not (run / "emu").exists()):
+            return
+        emu = (run / "emu").read_text() if devices else "none"
+        info = dict(level=level, tree=tree, head=head, plan=key, context=context, branch=git("branch", "--show-current"),
+                    name=name, fake=str(bool(os.getenv("TH08_CHECK_FAKE"))), jobs=(run / "main").read_text(), time=time.strftime("%Y-%m-%dT%H:%M:%S%z"), emu=emu)
+        tmp = run / "stamp"
+        tmp.write_text("".join(f"{k}: {v}\n" for k,v in info.items()))
+        tmp.replace(stamp)
+        print("== stamp", stamp)
+
+
+def plan():
+    return subprocess.check_output(["tools/check_level", *revs], text=True)
+
+
+mode = sys.argv[1:2]
+quick = mode in (["--quick"], ["--ci"])
+selected = set(sys.argv[2:]) if mode == ["--quick"] else set()
+seen = set()
+if mode == ["--ci"]:
+    base = sys.argv[2]
+    revs = [base, head]
+elif quick:
+    base = head if git("status", "--porcelain") else git("merge-base", "master", head)
+    revs = [base]
+else:
+    clean()
+    base = git("merge-base", "master", head)
+    if base == head and git("rev-list", "--parents", "-1", head) != head:
+        base = git("rev-parse", "HEAD^")
+    revs = [base, head]
+requirements = plan()
+level = requirements.splitlines()[0]
+flags = {line.partition(":")[0] for line in requirements.splitlines()[1:] if not line.startswith(" ")}
+devices = [line.split()[1] for line in requirements.splitlines() if line.startswith("emu:")]
+if level in ("full", "batch"):
+    for variable in ("FAST", "ONLY", "PACK", "SCOPE", "CLIPPY_PENDING", "RUN_OUT"):
+        os.environ.pop(variable, None)
+if quick:
+    if mode == ["--ci"]:
+        require(level in ("docs", "targeted"), "CI scope mismatch")
+    name = "quick"
+    passed = set()
+    run = Path(tempfile.mkdtemp(prefix="quick.", dir=checks))
+    main_checks()
+    for device in devices:
+        if device in selected:
+            step(device, "tools/android/" + device, str(run / device))
+    require(not selected - seen, f"steps outside this plan: {sorted(selected - seen)}")
+    sys.exit(0)
+key, context = subprocess.check_output(["tools/check_level", "--key", base, head], text=True).split()
+if mode in (["run"], ["emu"]):
+    fields = sys.argv[2:]
+    if mode == ["run"]:
+        expected, *fields = fields
+        require(level == expected, "check level changed")
+    expected, name, directory = fields
+    require(head == expected, "HEAD changed since preparation")
+    run = Path(directory)
+else:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prepare", action="store_true")
+    parser.add_argument("--block", action="store_true")
+    parser.add_argument("--retry", type=Path)
+    parser.add_argument("name", nargs="?")
+    args = parser.parse_args()
+    if args.retry:
+        run = args.retry
+        name = (run / "name").read_text()
+    else:
+        name = args.name
+        require(name and "\n" not in name, "provide a check name")
+        if subprocess.run(["tools/check_level", "--stamp", base, head]).returncode == 0:
+            print("tools/check: already passed", stamp, file=sys.stderr)
+            sys.exit(0)
+        run = Path(tempfile.mkdtemp(prefix="run.", dir=checks))
+        for filename, value in [("head",head), ("name",name), ("plan",key)]:
+            (run / filename).write_text(value)
+        if devices:
+            (run / "needs_emu").touch()
+        print(f"tools/check: {name} at {head[:12]}, level {level}, {run}", file=sys.stderr)
+        if args.prepare:
+            print(level, head, run, int(bool(devices)))
+            sys.exit(0)
+
+require(run.resolve().parent == checks.resolve() and (run / "plan").read_text() == key
+        and (run / "head").read_text() == head, "retry requires the original tree, plan and environment")
+passed = set()
+if (run / "steps.jsonl").exists():
+    for line in (run / "steps.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        if row["rc"] == 0:
+            passed.add(row["step"])
+if mode != ["emu"]:
+    main_checks()
+    publish("main")
+    print(f"== check {name}: main checks PASS ({level})", flush=True)
+if mode != ["run"] and devices:
+    os.environ.setdefault("QEMU_PORT", str(5584 + 2 * int(os.environ.get("WORKQ_SLOT", "0"))))
+    for device in devices:
+        step(device, "env", "PROBE=0", "SCENE_SCROLL=0", "TH08_REQUIRE_DATA=1", "tools/android/" + device, str(run / device))
+    publish("emu")

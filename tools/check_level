@@ -1,102 +1,209 @@
-#!/bin/bash
-# usage: tools/check_level [BASE [TIP]] — the check a change needs, from the files it touches (default: work tree and
-# untracked files vs HEAD; with TIP: the commit TIP vs BASE). Prints light | full | batch with the deciding files; exit 0.
-#   light: build, clippy, unit tests (+ tools/android_check for Android/JNI code); no arch_check.
-#   full:  arch_check (game crates, the settings / host that configure them, the session tools or render changed).
-#   batch: full + the external replay batch (core / formats logic, build flags, toolchain, or the normal dependency
-#          tree of th08-core / -formats / -out changed: `cargo tree` against BASE).
-#   A manifest / Cargo.lock change that leaves that tree alone is full plus a `batch-due:` line (the batch train
-#   covers it: `tools/batch_job due COMMIT` after landing it); one that only bumps workspace versions is full.
-# Launcher / port menu / theme changed: a `ui:` line; tools/check then runs the uishots layout check.
-# Port menu, its model or the event loop changed: an `emu:` line; tools/check then also runs tools/android/menu_check.
-# th08-render changed: also a pixel check (arch_check hashes the draw commands, not the GPU output), printed as
-#   `pixels: …` after the level.
-# A core / formats source whose changed lines are all comments or blank is full, not batch.
-cd "$(dirname "$0")/.." || exit 1
-base=${1:-HEAD} tip=${2:-}
-untracked=; [[ -n $tip ]] || untracked=$(git ls-files --others --exclude-standard)
-files=$( { git diff --name-only "$base" $tip; echo "$untracked"; } | grep -v '^$' | sort -u)
-# th08-core modules that only draw (src/emit/), trace or test; they need the full check but not the replay batch.
-draw='^crates/th08-core/src/((anmdebug|trace|testdata|worldclone)\.rs|emit/.*)$'
-# True when every changed line of tracked .rs file $1 is a // comment or blank.
-comment_only() {
-  [[ $1 == *.rs ]] && ! grep -qxF "$1" <<<"$untracked" || return 1
-  local body
-  body=$(git diff -U0 "$base" $tip -- "$1" | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ')
-  [[ -n $body ]] && ! grep -qvE '^[-+][[:space:]]*(//.*)?$' <<<"$body"
-}
-manifests='^(Cargo\.lock|Cargo\.toml|crates/th08-(core|formats|out)/Cargo\.toml)$'
-batch=$(grep -E '^(\.cargo/|rust-toolchain)|^crates/th08-(core|formats)/src/|^tools/(batch_job|batch_run|batch/[^/]+\.identical)$' <<<"$files" | grep -vE "$draw" |
-  while read -r f; do comment_only "$f" || echo "$f"; done)
-deps=$(grep -E "$manifests" <<<"$files")
-full=$(grep -E '^crates/th08-(core|formats|out|tools|render)/|^specs/data/|^src/(settings|platform)\.rs$|^tools/arch_check$' <<<"$files")
-due=
-if [[ -n $deps && -z $batch ]]; then
-  # Prints `core: why` (batch), `deps: why` (batch-due) or `version` (workspace versions only).
-  scope=$(python3 -I - "$base" $deps <<'PY'
-import os, re, subprocess, sys, tempfile, tomllib
-base, files = sys.argv[1], sys.argv[2:]
-DEP = {"dependencies", "dev-dependencies", "build-dependencies"}
-def strip(d):
-    d = {k: v for k, v in d.items() if k not in DEP}
-    if isinstance(d.get("target"), dict):
-        d["target"] = {t: {k: v for k, v in c.items() if k not in DEP} for t, c in d["target"].items()}
-        d["target"] = {t: c for t, c in d["target"].items() if c} or None
-    for k in ("package",):
-        if isinstance(d.get(k), dict): d[k] = {a: b for a, b in d[k].items() if a != "version"}
-    if isinstance(d.get("workspace"), dict):
-        w = {a: b for a, b in d["workspace"].items() if a != "dependencies"}
-        if isinstance(w.get("package"), dict): w["package"] = {a: b for a, b in w["package"].items() if a != "version"}
-        d["workspace"] = w
-    return d
-for f in files:
-    if not f.endswith(".toml"): continue
-    old = subprocess.run(["git", "show", f"{base}:{f}"], capture_output=True, text=True)
-    try: new = open(f).read()
-    except OSError: new = ""
-    if old.returncode or not new: print(f"core: {f} added or removed"); sys.exit()
-    if strip(tomllib.loads(old.stdout)) != strip(tomllib.loads(new)):
-        print("core: keys besides dependencies / versions changed"); sys.exit()
-def tree(root, *sel):
-    r = subprocess.run(["cargo", "tree", "-q", "--locked", "--offline", *sel, "--prefix", "depth", "-f", "{p} {f}"],
-                       cwd=root, capture_output=True, text=True)
-    if r.returncode: return None
-    out = []
-    for l in r.stdout.splitlines():
-        l = re.sub(r" \(/[^)]*\)", " (path)", l.strip())
-        out.append(re.sub(r"^(\S+) v\S+ \(path\)", r"\1 (path)", l))
-    return out
-with tempfile.TemporaryDirectory(prefix="check_level.") as t:
-    a = subprocess.Popen(["git", "archive", base], stdout=subprocess.PIPE)
-    subprocess.run(["tar", "-x", "-C", t], stdin=a.stdout, check=True); a.wait()
-    core = ["-e", "normal", "-p", "th08-core", "-p", "th08-formats", "-p", "th08-out"]
-    b, n = tree(t, *core), tree(".", *core)
-    if b is None or n is None: print("core: cargo tree failed (offline, --locked)"); sys.exit()
-    if b != n:
-        c = lambda v: {x.lstrip("0123456789").removesuffix(" (*)") for x in v}
-        d = [f"+{x}" for x in sorted(c(n) - c(b))] + [f"-{x}" for x in sorted(c(b) - c(n))]
-        d = d or ["(dependency edges)"]
-        print("core: th08-core / -formats / -out tree " + ", ".join(d[:4]) + (" …" if len(d) > 4 else "")); sys.exit()
-    ws = ["--workspace", "-e", "normal,build"]
-    print("version" if tree(t, *ws) == tree(".", *ws) else "deps: dependencies outside the th08-core / -formats / -out tree")
-PY
-)
-  case $scope in
-    core:*) batch=$(echo "$deps" | sed "1s|\$|  (${scope#core: })|") ;;
-    deps:*) full=$(printf '%s\n%s' "$full" "$deps" | grep -v '^$'); due=${scope#deps: } ;;
-    *) full=$(printf '%s\n%s' "$full" "$deps" | grep -v '^$') ;;
-  esac
-elif [[ -n $deps ]]; then batch=$(printf '%s\n%s' "$batch" "$deps")
-fi
-if [[ -n $batch ]]; then echo batch; echo "$batch" | sed 's/^/  /' | head -20
-elif [[ -n $full ]]; then echo full; echo "$full" | sed 's/^/  /' | head -20
-else echo light; fi
-[[ -n $due && -z $batch ]] &&
-  echo "batch-due: $due; after landing: tools/batch_job due COMMIT (the batch train runs it)"
-grep -qE '^src/(launcher|platform/portmenu|theme|uicheck)|^crates/th08-tools/src/bin/uishots\.rs$' <<<"$files" &&
-  echo "ui: uishots (layout check of the launcher / port-menu matrix; tools/check runs it)"
-grep -qE '^src/(app\.rs|menu_model\.rs|settings_store\.rs|platform/back\.rs|platform/portmenu)|^tools/android/menu_check$' <<<"$files" &&
-  echo "emu: tools/android/menu_check (Scene menu transitions; tools/check runs it after the main checks)"
-grep -q '^crates/th08-render/' <<<"$files" &&
-  echo "pixels: hirescmp SRC --scale 1 --save OLD on the old build, --ref OLD on the new one (TH08_DIR, GPU); cargo test -p th08-render"
-exit 0
+#!/usr/bin/env python3
+"""Select checks for BASE..TIP or the working tree, including untracked files."""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+sys.dont_write_bytecode = True
+from check_inputs import digest, git, main_dir, toolchain
+
+os.chdir(Path(__file__).resolve().parents[1])
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("base", nargs="?", default="HEAD")
+parser.add_argument("tip", nargs="?")
+parser.add_argument("--ci", action="store_true")
+parser.add_argument("--stamp", action="store_true")
+parser.add_argument("--key", action="store_true")
+args = parser.parse_args()
+base = git("rev-parse", "--verify", args.base + "^{commit}")
+tip = git("rev-parse", "--verify", args.tip + "^{commit}") if args.tip else None
+revs = [base, tip] if tip else [base]
+files = set(git("diff", "--no-renames", "--name-only", "-z", *revs).strip("\0").split("\0")) - {""}
+if not tip:
+    files.update(git("ls-files", "--others", "--exclude-standard", "-z").strip("\0").split("\0"))
+    files.discard("")
+
+DOC = r"(?:README(?:\.[\w-]+)?|CONTRIBUTING|AGENTS|tools/README|docs/.+|\.github/release-notes)\.md"
+LANG = r"i18n/(?:[^/]+\.toml|fonts/[^/]+\.otf)|src/i18n\.rs"
+LAUNCHER = r"src/(?:launcher(?:/.*)?|theme|uicheck)\.rs"
+ANDROID = r"android/.*|tools/android/(?:import_check|import_probe\.py|jvm_check)"
+IMPORT = r"src/(?:translations(?:/.*)?|packs|saves|replays)\.rs|crates/th08-repack/src/.*\.rs"
+ANDROID_IMPORT = r"android/app/src/(?:main|test)/.*(?:GameDocuments|GameImport|Packs|Saves|Replays|LauncherActivity|LauncherUi|LauncherStats)(?:Test)?\.kt|android/app/src/main/AndroidManifest\.xml|tools/android/import.*"
+UI = r"src/(?:launcher|platform/portmenu|theme|uicheck).*|crates/th08-tools/src/bin/uishots\.rs"
+MENU = r"src/(?:app\.rs|menu_model\.rs|settings_store\.rs|platform/back\.rs|platform/portmenu.*)|tools/android/menu_check"
+BATCH = r"tools/(?:check_level|release_gate)|\.cargo/.*|rust-toolchain.*|tools/(?:batch_job|batch_run|batch_state|check_inputs\.py|batch/.*\.identical)|(?:crates/[^/]+/)?build\.rs|crates/th08-replay/src/.*|crates/th08-tools/src/(?:bin/)?session\.rs"
+FULL = r"crates/th08-(?:core|formats|out|tools|render)/.*|specs/data/.*|src/(?:settings|platform)\.rs|tools/arch_check"
+MANIFEST = r"Cargo\.lock|(?:.*/)?Cargo\.toml"
+
+
+def matches(pattern):
+    return {f for f in files if re.fullmatch(pattern, f)}
+
+
+def comments_only(path):
+    patch = git("diff", "-U0", *revs, "--", path)
+    lines = [s[1:].strip() for s in patch.splitlines() if s.startswith(('+', '-')) and not s.startswith(('+++ ', '--- '))]
+    return bool(lines) and all(not line or line.startswith("//") for line in lines)
+
+
+def changed_version():
+    if not {"Cargo.toml", "Cargo.lock"} <= files:
+        return False
+    old = git("show", base + ":Cargo.toml")
+    new = git("show", tip + ":Cargo.toml") if tip else Path("Cargo.toml").read_text()
+    a, b = [tomllib.loads(text)["package"]["version"] for text in (old, new)]
+    if not re.fullmatch(r'\d+\.\d+\.\d+', b) or a == b:
+        return False
+    for name in ("Cargo.toml", "Cargo.lock"):
+        before = subprocess.check_output(["git", "show", base + ":" + name])
+        after = subprocess.check_output(["git", "show", tip + ":" + name]) if tip else Path(name).read_bytes()
+        def anchor(v):
+            return f'name = "th08"\nversion = "{v}"'.encode()
+        if before.count(anchor(a)) != 1 or before.replace(anchor(a), anchor(b)) != after:
+            return False
+    return True
+
+
+def archive(ref, path):
+    path.mkdir()
+    with subprocess.Popen(["git", "archive", ref], stdout=subprocess.PIPE) as stream:
+        subprocess.run(["tar", "-x", "-C", path], stdin=stream.stdout, check=True)
+        if stream.wait():
+            raise ValueError("git archive failed")
+
+
+def dependency_scope():
+    with tempfile.TemporaryDirectory(prefix="th08-plan-") as tmp:
+        old, new = Path(tmp, "old"), Path(tmp, "new")
+        archive(base, old)
+        if tip:
+            archive(tip, new)
+        else:
+            new = Path.cwd()
+        for f in matches(MANIFEST) - {"Cargo.lock"}:
+            def settings(root):
+                doc = tomllib.loads((root / f).read_text())
+                for table in [doc, *doc.get('target', {}).values()]:
+                    for key in ('dependencies', 'dev-dependencies', 'build-dependencies'):
+                        table.pop(key, None)
+                doc.get('workspace', {}).pop('dependencies', None)
+                return doc
+            if settings(old) != settings(new):
+                return "batch"
+        def core(root):
+            text = subprocess.check_output(["cargo", "tree", "--locked", "--offline", "--target", "all",
+                "-e", "normal,build", "-p", "th08-core", "-p", "th08-formats", "-p", "th08-out",
+                "--prefix", "depth", "-f", "{p} {f}"], cwd=root, text=True)
+            return text.replace(str(root), "<workspace>")
+        return "batch" if core(old) != core(new) else "deps"
+
+
+def stamp(ref):
+    tree = git("rev-parse", ref + "^{tree}")
+    path = main_dir() / "devdata/checks" / (tree + ".pass")
+    if not path.is_file():
+        return {}
+    fields = dict(line.split(": ", 1) for line in path.read_text().splitlines() if ": " in line)
+    return fields if fields.get("tree") == tree and fields.get("head") == ref else {}
+
+
+def context_for(level):
+    if level == "docs":
+        return "docs"
+    if level in ("batch", "full", "version") and not os.getenv("TH08_CHECK_FAKE"):
+        ref = main_dir() / "devdata/arch_ref"
+        result = subprocess.run(["tools/arch_check", "identity", ref], text=True, stdout=subprocess.PIPE)
+        if result.returncode:
+            return None
+        return digest([toolchain(), result.stdout])
+    return toolchain()
+
+
+def plan():
+    if files and files == matches(DOC):
+        return ["docs"]
+    try:
+        bump = changed_version()
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError):
+        bump = False
+    if bump and len(files) == 2:
+        fields = stamp(base)
+        valid = (fields.get("level") in ("full", "batch")
+                 and fields.get("fake") == str(bool(os.getenv("TH08_CHECK_FAKE")))
+                 and fields.get("plan") and fields.get("context")
+                 and fields["context"] == context_for("version"))
+        return ["version" if valid else "full", "version: check release metadata"]
+    critical = matches(r"crates/th08-(?:core|formats)/src/.*")
+    critical -= matches(r"crates/th08-core/src/(?:(?:anmdebug|trace|testdata|worldclone)\.rs|emit/.*)")
+    batch = matches(BATCH) | {f for f in critical if not f.endswith('.rs') or not comments_only(f)}
+    full = matches(FULL) - matches(MANIFEST)
+    extra = []
+    deps = matches(MANIFEST)
+    if bump:
+        full |= {"Cargo.toml", "Cargo.lock"}
+        deps -= {"Cargo.toml", "Cargo.lock"}
+        extra.append("version: check release metadata")
+    if deps and not batch and not args.ci:
+        try:
+            scope = dependency_scope()
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            scope = "batch"
+        if scope == "batch":
+            batch |= deps
+        else:
+            extra.append("batch-due: dependencies outside the core tree")
+    if deps:
+        extra.append("deps: audit and compile before tests")
+    if matches(UI) or matches(LANG):
+        extra.append("ui: uishots")
+    if matches(LANG):
+        extra.append("i18n: tables and fonts")
+    if matches(r"(?:src|crates|xtask)/.*\.rs"):
+        extra.append("rust: format")
+    if matches(LAUNCHER):
+        extra.append("launcher: launcher tests")
+    if matches(ANDROID) or matches(IMPORT):
+        extra.append("android: JVM tests")
+    if matches(IMPORT) or matches(ANDROID_IMPORT):
+        extra.append("import: Rust tests")
+    if matches(IMPORT) or matches(ANDROID_IMPORT) or matches(r"android/app/src/main/.*"):
+        extra.append("emu: import_check")
+    if matches(MENU):
+        extra.append("emu: menu_check")
+    if matches("crates/th08-render/.*"):
+        extra.append("pixels: hirescmp and th08-render GPU tests")
+    if matches(r"tools/(?:test_.*|batch_job|batch_run|batch_state|check.*|land|release_gate|arch_check|version_check|doc_links)"):
+        extra.append("policy: tooling regression tests")
+    if matches(r"(?:tools/fmath_xplat/.*|crates/th08-core/src/fmath.rs|rust-toolchain.*|\.cargo/.*)"):
+        extra.append("math: cross-platform comparisons")
+    if matches(DOC):
+        extra.append("docs: check links")
+    if batch or full:
+        return ["batch" if batch else "full", *["  " + f for f in sorted(batch or full)[:20]], *extra]
+    focused = matches(DOC) | matches(LANG) | matches(LAUNCHER) | matches(ANDROID) | matches(IMPORT)
+    return ["targeted" if files and files == focused else "light", *extra]
+
+
+result = plan()
+if args.stamp or args.key:
+    if not tip:
+        parser.error("stamp checks require BASE and TIP")
+    context = context_for(result[0])
+    if not context:
+        sys.exit("tools/check_level: missing or incompatible architecture reference, freeze the clean baseline")
+    key = digest([base, tip, result, context, bool(os.getenv("TH08_CHECK_FAKE"))])
+    if args.key:
+        print(key, context)
+    else:
+        saved = stamp(tip)
+        if saved.get("plan") != key or saved.get("level") != result[0]:
+            sys.exit(1)
+        if any(s.startswith("emu:") for s in result) and saved.get("emu", "none") == "none":
+            sys.exit(1)
+else:
+    print(*result, sep="\n")

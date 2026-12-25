@@ -1,8 +1,6 @@
 name: Check
 
-# What runs without game data: fmt, deny, clippy, unit tests, the wasm and Android builds, fmath cross-target digests,
-# spec citations, the static rules. arch_check, the replay batches and the emulator need th08.dat and stay local
-# (tools/check_level).
+# Plan checks on the actual push or PR diff. Device and replay checks run locally.
 on:
   push:
     branches: [master]
@@ -19,7 +17,62 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.diff.outputs.scope }}
+      base: ${{ steps.diff.outputs.base }}
+      ui: ${{ steps.diff.outputs.ui }}
+      jvm: ${{ steps.diff.outputs.jvm }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ! git rev-parse --verify "$BASE^{commit}" >/dev/null 2>&1; then
+            echo "scope=general" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          plan=$(tools/check_level --ci "$BASE" HEAD)
+          echo "$plan"
+          scope=$(head -1 <<< "$plan")
+          case "$scope" in
+            docs) tools/check --ci "$BASE" ;;
+            targeted) ;;
+            *) scope=general ;;
+          esac
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          if grep -q '^ui:' <<< "$plan"; then echo "ui=true" >> "$GITHUB_OUTPUT"; fi
+          if grep -q '^android:' <<< "$plan"; then echo "jvm=true" >> "$GITHUB_OUTPUT"; fi
+
+  targeted:
+    needs: plan
+    if: needs.plan.outputs.scope == 'targeted'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - if: needs.plan.outputs.jvm == 'true'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - if: needs.plan.outputs.jvm == 'true'
+        run: sdkmanager --install "platforms;android-37.2" "build-tools;36.0.0" > /dev/null
+      - run: tools/check --ci "${{ needs.plan.outputs.base }}"
+
   fmt:
+    needs: plan
+    if: needs.plan.outputs.scope == 'general'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -28,6 +81,8 @@ jobs:
       - run: cargo fmt --all --check
 
   deny:
+    needs: plan
+    if: needs.plan.outputs.scope == 'general'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -38,6 +93,8 @@ jobs:
           command: check
 
   spec-refs:
+    needs: plan
+    if: needs.plan.outputs.scope == 'general'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -48,6 +105,8 @@ jobs:
   # Static rules that need no game data: core boundary (no window / GPU / audio crates in th08-core / th08-out), the
   # emit rule, no plan-doc pointers in code.
   rules:
+    needs: plan
+    if: needs.plan.outputs.scope == 'general'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -57,8 +116,12 @@ jobs:
       - run: tools/emit_rule
       - run: tools/doc_pointers
       - run: tools/test_batch
+      - run: tools/test_checks
+      - run: tools/land --selftest
 
   clippy:
+    needs: plan
+    if: needs.plan.outputs.scope == 'general'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -76,6 +139,8 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   test:
+    needs: plan
+    if: needs.plan.outputs.scope == 'general'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -91,8 +156,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       # No TH08_DIR here: tests that need th08.dat or a GPU print `skipped: <test>: <why>` and pass.
       - run: cargo test --locked --workspace
+      - if: needs.plan.outputs.ui == 'true'
+        run: cargo run --locked -p th08-tools --bin uishots
 
   wasm:
+    needs: plan
+    if: needs.plan.outputs.scope == 'general'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -108,6 +177,8 @@ jobs:
           RUSTFLAGS: -D warnings
 
   android:
+    needs: plan
+    if: needs.plan.outputs.scope == 'general'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -133,9 +204,16 @@ jobs:
           TH08_REQUIRE_ANDROID: 1
           V: 1
         run: tools/android_check
+      - if: needs.plan.outputs.jvm == 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+          sdkmanager --install "platforms;android-37.2" "build-tools;36.0.0" > /dev/null
+          tools/android/jvm_check
 
   # fmath.rs bit for bit on wasm32 (node) and aarch64 (static NDK build under qemu-aarch64) vs x86_64; no game data.
   fmath-xplat:
+    needs: plan
+    if: needs.plan.outputs.scope == 'general'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

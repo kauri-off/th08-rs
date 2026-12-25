@@ -65,6 +65,7 @@ pub(super) struct Nav {
     )]
     pending: Option<(Target, i32)>,
     order: Vec<Target>,
+    pub(super) visible_actions: usize,
     moved: bool,
     reset_ask: bool,
     // A short window: the game folder is the Settings tab's first row.
@@ -827,11 +828,15 @@ impl Model {
                 let (r, _) =
                     ui.allocate_exact_size(vec2(ui.max_rect().width(), 6.0), Sense::hover());
                 theme::rule(&p, egui::Rangef::new(x, right), r.min.y);
+                self.nav.visible_actions = 0;
                 for (t, text) in &rows {
                     let (r, _) =
                         ui.allocate_exact_size(vec2(ui.max_rect().width(), row_h), Sense::hover());
                     let row = Rect::from_x_y_ranges(x..=x + w, r.y_range());
                     let band = Rect::from_x_y_ranges(panel.min.x + 6.0..=screen.max.x, r.y_range());
+                    if body.contains_rect(row) {
+                        self.nav.visible_actions += 1;
+                    }
                     let resp = self.target(ui, &p, band, *t);
                     let lit = self.shows(*t);
                     let color = if lit { theme::TEXT_HI } else { theme::TEXT };

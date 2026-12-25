@@ -2,10 +2,10 @@
 # usage: tools/batch_job NAME — run the replay batch for both sets.
 #        tools/batch_job run NAME — the job: builds session (profile TH08_BATCH_PROFILE, default release) once, runs
 # tools/batch_run on both sets with it into target/batch_NAME/, prints the regressed replays; exit 1 on a regression
-# or a missing replay. A run on a clean tree is recorded in devdata/batch_results (`SHA PASS|FAIL NAME TIME`).
+# or a missing replay. A run on a clean tree is recorded in devdata/batch_results (`SHA PASS|FAIL NAME TIME INPUTS`).
 #        tools/batch_job due [REV…] — lists devdata/batch_due, or adds commits to it (check_level said batch-due).
 #        tools/batch_job train [--now] — with ≥ 3 due commits (or --now), the batch on master; PASS clears
-# the due list, FAIL bisects the due commits (a batch on each probe in a temporary worktree) and names the first bad one.
+# covered ancestors, FAIL bisects the due commits (a batch on each probe in a temporary worktree) and names the first bad one.
 # Keeps the newest 3 target/batch_* dirs. Env: J, TH08_BATCH_LIMIT (passed to tools/batch_run), TH08_BATCH_PROFILE (ship = the shipped packages' profile).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -16,14 +16,11 @@ if [[ -f $ROOT/.git ]]; then
   g=$(sed -n 's/^gitdir: //p' "$ROOT/.git"); [[ $g == */.git/worktrees/* ]] && MAIN=${g%%/.git/worktrees/*}
 fi
 DUE=$MAIN/devdata/batch_due
-RESULTS=$MAIN/devdata/batch_results
+cd "$ROOT" || exit 2
+source re/tools/localenv.sh
+mkdir -p "$MAIN/devdata" || exit 2
 
 usage() { sed -n 2,10p "$0"; exit 2; }
-
-record() {  # record SHA rc NAME
-  mkdir -p "$MAIN/devdata"
-  echo "$1 $([[ $2 == 0 ]] && echo PASS || echo FAIL) $3 $(date +%s)" >> "$RESULTS"
-}
 
 # One batch on commit $1 in a temporary worktree of the main checkout; exit code of the batch.
 batch_at() {
@@ -31,43 +28,42 @@ batch_at() {
   git -C "$MAIN" worktree remove --force "$wt" 2> /dev/null
   git -C "$MAIN" worktree add -q --detach "$wt" "$sha" || return 2
   echo "== batch $name on $(git -C "$MAIN" log -1 --format='%h %s' "$sha")"
-  (cd "$wt" && TH08_BATCH_NORECORD=1 TH08_BATCH_REQUIRE_CLEAN=1 env -u CARGO_TARGET_DIR tools/batch_job run "$name" "$sha"); rc=$?
+  (cd "$wt" && TH08_BATCH_REQUIRE_CLEAN=1 env -u CARGO_TARGET_DIR tools/batch_job run "$name" "$sha"); rc=$?
   git -C "$MAIN" worktree remove --force "$wt"
   return $rc
 }
 
 case ${1:-} in
   '' | -h | --help) usage ;;
-  due)
-    shift
-    if (( $# == 0 )); then [[ -s $DUE ]] && cat "$DUE" || echo "batch_due: empty"; exit 0; fi
-    mkdir -p "$MAIN/devdata"; touch "$DUE"
-    for r in "$@"; do
-      sha=$(git -C "$ROOT" rev-parse --verify -q "$r^{commit}") || { echo "batch_job due: no commit $r"; exit 2; }
-      grep -q "^$sha " "$DUE" || git -C "$ROOT" log -1 --format='%H %s' "$sha" >> "$DUE"
-    done
-    cat "$DUE"; exit 0 ;;
+  due) exec tools/batch_state "$@" ;;
   train)
-    n=$(if [[ -f $DUE ]]; then awk 'NF { ++n } END { print n + 0 }' "$DUE"; else echo 0; fi)
+    if [[ ${2:-} == --now && $(git rev-parse HEAD) != "$(git rev-parse master)" ]]; then
+      echo "batch train: land the release candidate on master before --now" >&2
+      exit 2
+    fi
+    exec 8>"$MAIN/devdata/batch-train.lock" || exit 2
+    flock -x 8 || exit 2
+    if [[ -z ${TH08_BATCH_LIMIT:-} ]] && tools/batch_state train; then exit 0; fi
+    if [[ -f $DUE ]]; then
+      n=$(awk 'NF { ++n } END { print n + 0 }' "$DUE")
+    else
+      n=0
+    fi
     if [[ ${2:-} != --now ]] && (( n < 3 )); then echo "batch train: $n due commit(s), runs at 3 (or --now)"; exit 0; fi
-    exec "$ROOT/tools/batch_job" _train ;;
-  _train)
     cd "$MAIN" || exit 2
     snap=$(mktemp); trap 'rm -f "$snap"' EXIT
     [[ -f $DUE ]] && cp "$DUE" "$snap"
     master=$(git rev-parse master) || exit 2
     echo "== train: master $(git log -1 --format='%h %s' master), $(grep -c . "$snap") due"
-    if [[ $(git rev-parse HEAD) == "$master" && -z $(git status --porcelain --untracked-files=no) ]]; then
-      TH08_BATCH_NORECORD=1 TH08_BATCH_REQUIRE_CLEAN=1 tools/batch_job run train "$master"; rc=$?
+    if [[ $(git rev-parse HEAD) == "$master" && -z $(git status --porcelain) ]]; then
+      TH08_BATCH_REQUIRE_CLEAN=1 tools/batch_job run train "$master"; rc=$?
     else
       batch_at "$master" train; rc=$?
     fi
     if [[ -n ${TH08_BATCH_LIMIT:-} ]]; then echo "== train: TH08_BATCH_LIMIT run, nothing recorded or cleared"; exit $rc; fi
     (( rc <= 1 )) || exit "$rc"
-    record "$master" "$rc" train || exit 2
     if (( rc == 0 )); then
-      [[ -s $snap ]] && { grep -vxFf "$snap" "$DUE" > "$DUE.tmp"; mv "$DUE.tmp" "$DUE"; }
-      echo "== train: PASS on master; due list cleared"; exit 0
+      echo "== train: PASS on master; covered commits cleared"; exit 0
     fi
     # Bisect the due commits in history order; before the first one counts as good, master as bad.
     mapfile -t due < <(git rev-list --reverse master | grep -xFf <(cut -d' ' -f1 "$snap"))
@@ -76,7 +72,6 @@ case ${1:-} in
       mid=$(( (lo + hi) / 2 ))
       batch_at "${due[mid]}" "bisect-${due[mid]:0:8}"; r=$?
       (( r <= 1 )) || exit "$r"
-      record "${due[mid]}" "$r" "bisect-${due[mid]:0:8}" || exit 2
       if (( r == 0 )); then lo=$mid; else hi=$mid; fi
     done
     if (( ${#due[@]} == 0 )); then
@@ -89,24 +84,34 @@ case ${1:-} in
     exit 1 ;;
   run) ;;
   *)
-    source "$ROOT/re/tools/localenv.sh"
+    if [[ -z ${TH08_BATCH_LIMIT:-} ]] && tools/batch_state reuse; then exit 0; fi
     set -- run "$1" ;;
 esac
 
-n=${2:-}; [[ -n $n ]] || usage
+n=${2:-}; [[ $n =~ ^[[:alnum:]_.-]+$ ]] || usage
 cd "$ROOT" || exit 2
 head=$(git rev-parse HEAD) || exit 2
 if [[ $head != "${3:-$head}" ]]; then
   echo "FAIL: HEAD changed since the batch was queued"; exit 2
 fi
-initial_status=$(git status --porcelain --untracked-files=no) || exit 2
+initial_status=$(git status --porcelain) || exit 2
 if [[ -n ${TH08_BATCH_REQUIRE_CLEAN:-} && -n $initial_status ]]; then
   echo "FAIL: the batch train requires a clean checkout"; exit 2
 fi
 T=${CARGO_TARGET_DIR:-$ROOT/target}
 O=$ROOT/target/batch_$n
 P=${TH08_BATCH_PROFILE:-release}
-cargo build --profile "$P" --locked -p th08-tools --bin session || { echo "FAIL: build"; exit 2; }
+identity=
+if [[ -z ${TH08_BATCH_NORECORD:-}${TH08_BATCH_LIMIT:-}$initial_status ]]; then
+  identity=$(python3 tools/check_inputs.py batch) || exit 2
+fi
+if ! cargo build --profile "$P" --locked -p th08-tools --bin session; then
+  if [[ -n $identity && $(git rev-parse HEAD) == "$head" && -z $(git status --porcelain) ]]; then
+    tools/batch_state record "$head" FAIL "$n" "$identity"
+  fi
+  echo "FAIL: build"
+  exit 2
+fi
 rm -rf "$O"; mkdir -p "$O"
 cp "$T/$P/session" "$O/session.bin" || exit 2
 export SESSION_BIN=$O/session.bin
@@ -117,7 +122,7 @@ for s in $SETS; do
   echo "== $s"
   tools/batch_run "$s" "$O/$s" || { rc=1; failed+=" $s"; }
 done
-current_status=$(git status --porcelain --untracked-files=no) || exit 2
+current_status=$(git status --porcelain) || exit 2
 if [[ $(git rev-parse HEAD) != "$head" || ( -z $initial_status && -n $current_status ) ]]; then
   echo "FAIL: checkout changed during the batch; no result recorded"; exit 2
 fi
@@ -125,7 +130,9 @@ if [[ -n $failed ]]; then echo "== batch $n: FAIL:$failed"; else echo "== batch 
 for s in $SETS; do [[ -s $O/$s/regressions.txt ]] && cut -d' ' -f1 "$O/$s/regressions.txt" | sed "s/^/regressed $s: /"; done
 # Only a clean tree's result stands for its commit; a full-set run only (TH08_BATCH_LIMIT unset).
 if [[ -z ${TH08_BATCH_NORECORD:-} && -z ${TH08_BATCH_LIMIT:-} && -z $initial_status && -z $current_status ]]; then
-  record "$head" "$rc" "$n" || exit 2
+  after=$(python3 tools/check_inputs.py batch) || exit 2
+  [[ $after == "$identity" ]] || { echo "batch inputs changed during run"; exit 2; }
+  tools/batch_state record "$head" "$([[ $rc == 0 ]] && echo PASS || echo FAIL)" "$n" "$identity" || exit 2
 fi
 # Keep the newest 3 batch dirs.
 ls -dt "$ROOT"/target/batch_*/ 2> /dev/null | grep -v '/batch_train/$' | tail -n +4 | xargs -r rm -rf --

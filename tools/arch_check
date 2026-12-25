@@ -6,7 +6,8 @@
 # Env: J, CARGO_TARGET_DIR, RUN_OUT, ONLY (item regex), FAST=1 (traces only), SCOPE=logic (LOGIC_ITEMS), PACK (pack mounted, same results),
 # TH08_PUBLIC_SESSIONS_ONLY=1 (without the maintainer's private sessions; otherwise their absence is an error).
 # Needs TH08_DIR (or TH08_GAME_SRC in packaging/local/local.env); pilot replays: PILOT_SRC or $TH08_EXT_REPLAYS/ref, else none.
-set -u
+set -uo pipefail
+inputs=$(realpath "$(dirname "$0")/check_inputs.py")
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TARGET=${CARGO_TARGET_DIR:-$ROOT/target}
 BIN=$TARGET/release
@@ -41,16 +42,20 @@ else
 fi
 session_dir() { if [[ " $PRIVATE_SESSIONS " == *" $1 "* ]]; then echo "$PRIVATE_SRC/$1"; else echo "$SESSION_SRC/$1"; fi; }
 export -f session_dir
-export BIN SESSION_BIN DEMOSYNC_BIN DRAWRUN_BIN SESSION_SRC PRIVATE_SESSIONS PRIVATE_SRC PILOT_SRC TIME
+export SESSIONS BIN SESSION_BIN DEMOSYNC_BIN DRAWRUN_BIN SESSION_SRC PRIVATE_SESSIONS PRIVATE_SRC PILOT_SRC TIME
 
 mode=${1:-} dir=${2:-}
 FAST=${FAST:-}; SCOPE=${SCOPE:-}; [[ $mode == freeze ]] && FAST= SCOPE=
 [[ -z $SCOPE || $SCOPE == logic ]] || { echo "unknown SCOPE=$SCOPE"; exit 2; }
 [[ $SCOPE == logic ]] && FAST=1
-[[ ($mode == freeze || $mode == run) && -n $dir ]] || { sed -n 2,7p "$0"; exit 2; }
+[[ $mode == test || (($mode == freeze || $mode == run || $mode == compare || $mode == identity) && -n $dir) ]] || { sed -n 2,7p "$0"; exit 2; }
 [[ -n $TH08_DIR ]] || { echo "arch_check: no game data: set TH08_DIR (or TH08_GAME_SRC in packaging/local/local.env)"; exit 2; }
-[[ $mode == freeze || -f $dir/digests.txt ]] || { echo "arch_check: no reference in $dir: make one with \`tools/arch_check freeze $dir\` on the commit before the change"; exit 2; }
+[[ $mode == test || $mode == freeze || -f $dir/digests.txt ]] || { echo "arch_check: no reference in $dir: make one with \`tools/arch_check freeze $dir\` on the commit before the change"; exit 2; }
 find "$TH08_DIR" -maxdepth 1 -iname th08.dat 2> /dev/null | grep -q . || { echo "arch_check: no th08.dat in TH08_DIR=$TH08_DIR"; exit 2; }
+if [[ $mode == test ]]; then
+  cd "$ROOT" || exit 2
+  TH08_REQUIRE_DATA=1 exec timeout -k 10 1800 cargo test --locked -q --release --workspace
+fi
 dir=$(realpath -m "$dir")
 cd "$ROOT" || exit 2
 
@@ -75,6 +80,7 @@ all_items() {
 # One item into $1/$2: trace.txt, report.txt (stdout), draw.hash, time (seconds + peak RSS kB per process),
 # digest (sha256 of trace, report, draw.hash; written last — tools/arch_job counts */digest).
 run_item() {
+  set -e
   local o=$1/$2 n=${2#?_}
   rm -rf "$o"; mkdir -p "$o"
   local dl="--draw-hash --no-drawlog"; [[ -n ${FAST:-} ]] && dl=--no-drawlog
@@ -117,63 +123,84 @@ save_times() {
 
 # run_all OUT [TIMES_DIR]: runs the items into OUT, longest first by TIMES_DIR/times.txt (default OUT).
 run_all() {
-  ordered "${2:-$1}" | xargs -P "$J" -I{} bash -c 'run_item "$0" "$1"' "$1" {} | sort | tr '\n' ' '; echo
-}
-
-build() {
-  cargo build -q --release --workspace 2>&1 | grep -E '^error' && { echo "BUILD FAILED"; exit 1; }
+  ordered "${2:-$1}" | xargs -P "$J" -I{} bash -c 'run_item "$0" "$1"' "$1" {} | sort | tr '\n' ' ' || return 1; echo
 }
 
 t0=$SECONDS
 if [[ $mode == freeze ]]; then
-  build
-  mkdir -p "$dir"
+  if [[ -z ${ONLY:-}${PACK:-} && -n $(git status --porcelain) ]]; then
+    echo "arch_check: freeze a clean baseline checkout" >&2
+    exit 2
+  fi
+  if [[ -z ${ONLY:-}${PACK:-} ]] && python3 "$inputs" freeze "$dir"; then
+    echo "arch_check: reusing verified reference $dir"
+    exit 0
+  fi
+  mkdir -p "$dir" || exit 2
+  if [[ -n ${ONLY:-}${PACK:-} && -f $dir/reference.json ]]; then
+    echo "arch_check: use a separate directory for partial references" >&2
+    exit 2
+  fi
+  rm -f "$dir/reference.json"
+  before=$(python3 "$inputs" arch) || exit 2
+  head=$(git rev-parse HEAD) || exit 2
+  cargo build -q --locked --release --workspace || exit 1
   echo "J=$J"
-  run_all "$dir"
+  run_all "$dir" || exit 1
   save_times "$dir"
-  items | grep -E "${ONLY:-.}" | while read -r i; do echo "$i $(tr '\n' ' ' < "$dir/$i/digest")"; done > "$dir/digests.txt"
+  items | grep -E "${ONLY:-.}" | while read -r i; do echo "$i $(tr '\n' ' ' < "$dir/$i/digest")"; done > "$dir/digests.txt" || exit 1
+  if [[ -z ${ONLY:-}${PACK:-} ]]; then
+    [[ $head == "$(git rev-parse HEAD)" && $before == "$(python3 "$inputs" arch)" ]] || exit 2
+    python3 "$inputs" save "$dir" || exit 2
+  fi
   echo "frozen $(wc -l < "$dir/digests.txt") items into $dir ($(du -sh "$dir" | cut -f1)) in $((SECONDS - t0)) s"
   exit 0
 fi
+if [[ $mode == identity || -z ${ONLY:-}${SCOPE:-} ]]; then
+  python3 "$inputs" compare "$dir" || exit 2
+  diff -u <(items | sort) <(cut -d' ' -f1 "$dir/digests.txt" | sort) || { echo "arch_check: item set changed"; exit 2; }
+fi
 
-if [[ -n $PRIVATE_SRC && -z ${ONLY:-} ]]; then
-  for s in $PRIVATE_SESSIONS; do
-    grep -q "^s_$s " "$dir/digests.txt" || { echo "arch_check: reference $dir has no s_$s (frozen with TH08_PUBLIC_SESSIONS_ONLY=1?)"; exit 2; }
-  done
+if [[ $mode == identity ]]; then
+  sha256sum < "$dir/reference.json"
+  exit $?
 fi
 fail=0
-cargo fmt --all --check > /dev/null 2>&1 && echo "fmt ok" || { echo "fmt FAILED"; fail=1; }
-w=$(cargo build --release --workspace 2>&1 | grep -cE '^(warning|error)')
-[[ $w == 0 ]] && echo "build ok, 0 warnings" || { echo "build: $w warnings/errors"; fail=1; }
-# Clippy wall: every target, any warning fails. CLIPPY_PENDING lists files whose warnings are counted, not failed;
-# empty = `cargo clippy … -- -D warnings`.
-CLIPPY_PENDING=${CLIPPY_PENDING-}
-if [[ -z $CLIPPY_PENDING ]]; then
-  cargo clippy -q --workspace --all-targets -- -D warnings > /dev/null 2>&1 && echo "clippy ok, 0 warnings" || { echo "clippy FAILED"; fail=1; }
-elif cl=$("$ROOT/tools/lint_subset" 2>&1); then
-  read -r cw cp < <(awk -v p=" $CLIPPY_PENDING " '$2 != "total" {if (index(p, " " $2 " ")) n += $1; else w += $1} END {print w + 0, n + 0}' <<< "$cl")
-  [[ $cw == 0 ]] && echo "clippy ok, 0 warnings ($cp in pending files)" || { echo "clippy: $cw warnings"; grep -vE "total|${CLIPPY_PENDING// /|}" <<< "$cl" | head; fail=1; }
-else echo "clippy FAILED"; tail -5 <<< "$cl"; fail=1; fi
-"$ROOT/tools/core_deps" || fail=1
-"$ROOT/tools/emit_rule" | head -20; [[ ${PIPESTATUS[0]} == 0 ]] || fail=1
-"$ROOT/tools/doc_pointers" | head -20; [[ ${PIPESTATUS[0]} == 0 ]] || fail=1
-srefs=$(python3 "$ROOT/tools/spec_refs.py" 2>&1 | grep "^spec_refs:")
-[[ $srefs == *" 0 broken"* ]] && echo "spec refs ok" || { echo "spec refs FAILED: $srefs"; fail=1; }
-cargo check -q --release --workspace --lib --target wasm32-unknown-unknown > /dev/null 2>&1 && echo "wasm ok" || { echo "wasm FAILED"; fail=1; }
-ta=$SECONDS; a=$("$ROOT/tools/android_check"); ar=$?; echo "$a ($((SECONDS - ta)) s)"; [[ $ar == 0 ]] || fail=1
-# A hung test (GPU driver) must not hold the queue: 30 min covers the build and every test.
-# TH08_REQUIRE_DATA=1: a test that would skip for missing game data or GPU fails instead.
-t=$(TH08_REQUIRE_DATA=1 timeout -k 10 1800 cargo test -q --release --workspace 2>&1); trc=$?
-if (( trc == 124 || trc == 137 )); then echo "cargo test TIMED OUT (30 min)"; fail=1
-elif grep -qE 'FAILED|panicked|error(\[|:)' <<< "$t"; then echo "cargo test FAILED"; grep -E 'FAILED|panicked' <<< "$t" | head; fail=1
-else echo "cargo test ok ($(grep -oE '[0-9]+ passed' <<< "$t" | awk '{s+=$1} END{print s+0}') passed)"; fi
-echo "checks done in $((SECONDS - t0)) s"
+if [[ $mode == run ]]; then
+  cargo fmt --all --check > /dev/null 2>&1 && echo "fmt ok" || { echo "fmt FAILED"; fail=1; }
+  log=$(cargo build --locked --release --workspace 2>&1) || { echo "$log"; exit 1; }
+  w=$(grep -cE '^(warning|error)' <<< "$log")
+  [[ $w == 0 ]] && echo "build ok, 0 warnings" || { echo "build: $w warnings/errors"; fail=1; }
+  # Clippy wall: every target, any warning fails. CLIPPY_PENDING lists files whose warnings are counted, not failed;
+  # empty = `cargo clippy … -- -D warnings`.
+  CLIPPY_PENDING=${CLIPPY_PENDING-}
+  if [[ -z $CLIPPY_PENDING ]]; then
+    cargo clippy -q --workspace --all-targets -- -D warnings > /dev/null 2>&1 && echo "clippy ok, 0 warnings" || { echo "clippy FAILED"; fail=1; }
+  elif cl=$("$ROOT/tools/lint_subset" 2>&1); then
+    read -r cw cp < <(awk -v p=" $CLIPPY_PENDING " '$2 != "total" {if (index(p, " " $2 " ")) n += $1; else w += $1} END {print w + 0, n + 0}' <<< "$cl")
+    [[ $cw == 0 ]] && echo "clippy ok, 0 warnings ($cp in pending files)" || { echo "clippy: $cw warnings"; grep -vE "total|${CLIPPY_PENDING// /|}" <<< "$cl" | head; fail=1; }
+  else echo "clippy FAILED"; tail -5 <<< "$cl"; fail=1; fi
+  "$ROOT/tools/core_deps" || fail=1
+  "$ROOT/tools/emit_rule" | head -20; [[ ${PIPESTATUS[0]} == 0 ]] || fail=1
+  "$ROOT/tools/doc_pointers" | head -20; [[ ${PIPESTATUS[0]} == 0 ]] || fail=1
+  srefs=$(python3 "$ROOT/tools/spec_refs.py" 2>&1 | grep "^spec_refs:")
+  [[ $srefs == *" 0 broken"* ]] && echo "spec refs ok" || { echo "spec refs FAILED: $srefs"; fail=1; }
+  cargo check -q --release --workspace --lib --target wasm32-unknown-unknown > /dev/null 2>&1 && echo "wasm ok" || { echo "wasm FAILED"; fail=1; }
+  ta=$SECONDS; a=$("$ROOT/tools/android_check"); ar=$?; echo "$a ($((SECONDS - ta)) s)"; [[ $ar == 0 ]] || fail=1
+  # A hung test (GPU driver) must not hold the queue: 30 min covers the build and every test.
+  # TH08_REQUIRE_DATA=1: a test that would skip for missing game data or GPU fails instead.
+  t=$(TH08_REQUIRE_DATA=1 timeout -k 10 1800 cargo test -q --release --workspace 2>&1); trc=$?
+  if (( trc == 124 || trc == 137 )); then echo "cargo test TIMED OUT (30 min)"; fail=1
+  elif (( trc != 0 )) || grep -qE 'FAILED|panicked|error(\[|:)' <<< "$t"; then echo "cargo test FAILED"; grep -E 'FAILED|panicked' <<< "$t" | head; fail=1
+  else echo "cargo test ok ($(grep -oE '[0-9]+ passed' <<< "$t" | awk '{s+=$1} END{print s+0}') passed)"; fi
+  echo "checks done in $((SECONDS - t0)) s"
+fi
 
 out=${RUN_OUT:-$TARGET/arch_run}
 mkdir -p "$out"; find "$out" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +  # fresh dirs: progress counts */digest
 tdir=$out; [[ -f $out/times.txt ]] || tdir=$dir
 echo "J=$J"
-ITEMS=all_items run_all "$out" "$tdir" > /dev/null  # both batches in one queue: longest first across all
+ITEMS=all_items run_all "$out" "$tdir" > /dev/null || exit 1
 nd=0
 while read -r i _ tr _ rp _ dr; do
   [[ -f $out/$i/digest ]] || { echo "$i MISSING"; nd=$((nd + 1)); continue; }
@@ -214,3 +241,4 @@ done < <(all_items | grep -E '^f_' | grep -E "${ONLY:-.}")
 nd=$((nd + ne))
 echo "items differing: $nd${FAST:+ (FAST: traces only)}${SCOPE:+ (SCOPE=$SCOPE: $(all_items | wc -l) items)}; total $((SECONDS - t0)) s"
 [[ $nd == 0 && $fail == 0 ]] || exit 1
+if [[ -z ${ONLY:-}${SCOPE:-} ]]; then python3 "$inputs" compare "$dir" || exit 2; fi

@@ -3,6 +3,13 @@ name: Deploy web build to GitHub Pages
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - 'README*.md'
+      - 'docs/**/*.md'
+      - 'tools/README.md'
+      - 'CONTRIBUTING.md'
+      - 'AGENTS.md'
+      - '.github/release-notes.md'
   workflow_dispatch:
 
 permissions:

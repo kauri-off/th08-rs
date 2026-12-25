@@ -40,11 +40,17 @@ Run the project checks from [CONTRIBUTING.md](CONTRIBUTING.md#checks). The tool 
 
 - Each worktree uses its own `target/`. Keep local state, including reference paths and developer notes, in
   the gitignored `devdata/` directory.
-- `tools/check_level` determines which check a change needs. `light` runs build checks and unit tests.
-  `full` adds the architecture check. `batch` also requires the replay batch for release. Follow any `pixels:`
-  or `emu:` requirement. For a `batch-due:` change, record the commit with `tools/batch_job due COMMIT`.
-  `tools/batch_job train` runs the batch once three commits are due and bisects on failure. Run
-  `tools/release_gate` before a release.
-- `tools/check NAME` checks the committed tree and records a passing stamp in `devdata/checks/` in the main
-  checkout. For a change requiring the emulator, select its port with `QEMU_PORT`. `tools/land BRANCH`
-  in the main checkout uses the stamp to fast-forward a branch or runs the required checks after rebase.
+- During development use `tools/check_level` and the smallest applicable test or `tools/check --quick`.
+  Run the complete plan on the finished change. For an unchanged checkout use `tools/check --retry DIR`
+  with the failed run directory. After edits rerun the affected tests first, then check the new commit.
+- `tools/check_level` selects `docs`, `targeted`, `version`, `light`, `full` or `batch`. Follow its extra
+  requirements, including `ui:`, `android:`, every `emu:` and `pixels:`. Use `tools/android/jvm_check`
+  for JVM tests. It shares a Gradle lock with the APK packager.
+- `tools/check NAME` checks the committed tree and writes a passing stamp in the main checkout's
+  gitignored `devdata/checks/`. Select an emulator with `QEMU_PORT`. `tools/land BRANCH` fast-forwards
+  with a compatible stamp or rechecks after rebase. Keep release signing and artifact verification.
+- Land the complete candidate before forcing a replay train. For `batch-due:`, `tools/land` records
+  `tools/batch_job due COMMIT`. Record it yourself after a manual merge. `tools/batch_job train` groups
+  three queued commits and bisects failures. Before publishing, run `tools/release_gate`. If it needs
+  replays, run `tools/batch_job train --now` once on the integrated master and recheck the gate.
+  Reuse verified results. Never clear a pending check or stamp a run by hand.

@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Check new relative Markdown links in a committed diff."""
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.parse import unquote, urlsplit
+
+revs = sys.argv[1:]
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True)
+
+errors = []
+tracked = git("diff", "--name-only", "--diff-filter=AMR", *revs, "--", "*.md").splitlines()
+untracked = git("ls-files", "--others", "--exclude-standard", "--", "*.md").splitlines() if len(revs) == 1 else []
+for name in tracked + untracked:
+    lines = (["+" + l for l in Path(name).read_text().splitlines()] if name in untracked else
+             git("diff", "-U0", *revs, "--", name).splitlines())
+    for line in lines:
+        if not line.startswith("+"):
+            continue
+        for url in re.findall(r'\]\(([^ )]+)', line):
+            p = urlsplit(url)
+            if p.path and not p.scheme and not p.netloc and not p.path.startswith("/"):
+                if not (Path(name).parent / unquote(p.path)).exists():
+                    errors.append(f"{name}: missing link {url}")
+if errors:
+    sys.exit("\n".join(errors))

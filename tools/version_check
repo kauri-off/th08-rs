@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Verify a release-only version bump against Cargo, xtask and previous tags."""
+import json
+import os
+import subprocess
+import sys
+import tomllib
+
+sys.dont_write_bytecode = True
+from check_inputs import git
+
+old = tomllib.loads(git("show", sys.argv[1] + ":Cargo.toml"))["package"]["version"]
+packages = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))["packages"]
+new = next(p["version"] for p in packages if p["name"] == "th08")
+tag = "v" + new
+if tuple(map(int, new.split('.'))) <= tuple(map(int, old.split('.'))):
+    sys.exit("release version must increase")
+if os.getenv('TH08_RELEASE_TAG', tag) != tag:
+    sys.exit("TH08_RELEASE_TAG differs from Cargo.toml")
+if git("tag", "-l", tag) and git("rev-parse", tag + "^{commit}") != git("rev-parse", "HEAD"):
+    sys.exit(f"{tag} already points to another commit")
+name, code = subprocess.check_output(["cargo", "xtask", "version"], text=True,
+                                    env=dict(os.environ, TH08_RELEASE_TAG=tag)).split()
+if name != new or not 1 <= int(code) <= 2100000000:
+    sys.exit("unexpected xtask package metadata")
+for ref in git("tag", "--merged", "HEAD^", "-l", "v[0-9]*").splitlines():
+    if int(code) <= (int(git("log", "-1", "--format=%ct", ref)) - 1767225600) // 60:
+        sys.exit(f"Android versionCode does not increase over {ref}")
+print(f"{tag} versionCode={code}")

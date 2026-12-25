@@ -12,6 +12,7 @@ Renders every launcher view and port-menu page × window size × OS scale × lan
 save dir with stats and replays, nested game folder) and runs the layout check; exit 1 when it finds issues.
 Without OUT_DIR the layout check runs on the CPU; with it: PNGs, index.html and sheet_*.png contact sheets.
 --size keeps sizes whose name contains SUBSTR (phone, 1674x738, @2x); --all prints every issue.
+--import-fixture=DIR writes a synthetic old archive and a translation ZIP for the Android picker.
 --fixture=DIR only copies the fixture's save dir (score.dat, stats.jsonl, replay/) to DIR (for the Android check).";
 
 #[derive(Default)]
@@ -22,6 +23,7 @@ struct Args {
     size: Option<String>,
     all: bool,
     fixture: Option<PathBuf>,
+    import_fixture: Option<PathBuf>,
 }
 
 impl Args {
@@ -37,6 +39,8 @@ impl Args {
             } else if x == "--help" || x == "-h" {
                 println!("{USAGE}");
                 std::process::exit(0);
+            } else if let Some(v) = x.strip_prefix("--import-fixture=") {
+                a.import_fixture = Some(v.into());
             } else if let Some(v) = x.strip_prefix("--fixture=") {
                 a.fixture = Some(v.into());
             } else if x == "--all" {
@@ -62,7 +66,13 @@ struct Size {
 }
 
 fn sizes() -> Vec<Size> {
-    let mut v = Vec::new();
+    let mut v = vec![Size {
+        name: "640x480@1x",
+        px: (640, 480),
+        density: 1.0,
+        safe: SafeArea::default(),
+        phone: false,
+    }];
     for px in [(1280, 960), (1674, 738), (1920, 1080), (2560, 1440)] {
         for (d, dn) in [(1.0, "1x"), (1.5, "1.5x"), (2.0, "2x")] {
             v.push(Size {
@@ -326,6 +336,12 @@ fn launcher_model(
         "settings_end" => m.shot_scroll_end(),
         "replays" => m.set_tab(Tab::Replays),
         "stats" => m.set_tab(Tab::Stats),
+        "version_error" => {
+            m.view = View::Error(format!(
+                "error : データのバージョンが違います: {} not in archive",
+                th08_core::scoredat::VER_LIST_NAME
+            ));
+        }
         "error" => {
             m.view = View::Error(
                 "/home/someone/Games/Touhou Project/TH08 - Imperishable Night/th08.dat: \
@@ -489,6 +505,26 @@ struct Frame {
 fn main() -> anyhow::Result<()> {
     env_logger::init();
     let args = Args::parse();
+    if let Some(dir) = args.import_fixture {
+        std::fs::create_dir(&dir)?;
+        let dat = th08_formats::archive::pack(&[
+            ("th08_0100b.ver", b"fixture"),
+            ("menu.anm", b"fixture"),
+        ]);
+        let zip = th08::packs::write_zip(&[
+            (
+                "lang_fr/pack.toml".into(),
+                b"language = 'fr'\ntitle = 'Local French'\n".to_vec(),
+            ),
+            (
+                "lang_fr/text/msg.json".into(),
+                br#"{"example":"Test"}"#.to_vec(),
+            ),
+        ])?;
+        std::fs::write(dir.join("th08.dat"), dat)?;
+        std::fs::write(dir.join("th08-test-fr.zip"), zip)?;
+        return Ok(());
+    }
     let fx = Fixture::new()?;
     if let Some(dir) = &args.fixture {
         copy_dir(&fx.save, dir)?;
@@ -500,6 +536,7 @@ fn main() -> anyhow::Result<()> {
         .collect();
     let sizes: Vec<Size> = sizes()
         .into_iter()
+        .filter(|s| args.only.as_deref() != Some("portmenu") || s.px != (640, 480))
         .filter(|s| {
             args.size
                 .as_ref()
@@ -537,9 +574,13 @@ fn main() -> anyhow::Result<()> {
             let s = fx.settings(lang);
             let mut pages: Vec<Page> = Vec::new();
             if matches!(args.only.as_deref(), None | Some("launcher")) {
-                pages.extend(LAUNCHER.iter().map(|v| Page::Launcher(v)));
+                if sz.px == (640, 480) {
+                    pages.push(Page::Launcher("version_error"));
+                } else {
+                    pages.extend(LAUNCHER.iter().map(|v| Page::Launcher(v)));
+                }
             }
-            if matches!(args.only.as_deref(), None | Some("portmenu")) {
+            if sz.px != (640, 480) && matches!(args.only.as_deref(), None | Some("portmenu")) {
                 pages.extend(menu_pages(&s, sz));
             }
             for page in pages {

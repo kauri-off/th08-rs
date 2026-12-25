@@ -8,8 +8,6 @@
 set -u
 M=$(cd "$(dirname "$0")/.." && pwd)
 die() { echo "tools/land: $*"; exit 1; }
-rank() { case $1 in light) echo 1 ;; full) echo 2 ;; batch) echo 3 ;; *) echo 0 ;; esac; }
-
 setup() {
   git -C "$M" config merge.th08-font.name "regenerate the i18n font subset (tools/i18n_font_subset)"
   git -C "$M" config merge.th08-font.driver 'tools/i18n_font_subset --merge %O %A %B'
@@ -23,7 +21,7 @@ stamp_ok() {
     status=$(git -C "$2" status --porcelain) || return 1
     [[ -z $status ]] || { echo "tools/land: $2 has uncommitted or untracked files"; return 1; }
     rule=$2/tools/check_level
-  elif ! git diff --quiet master "$1" -- tools/check_level; then
+  elif ! git diff --quiet master "$1" -- tools/check_level tools/check_inputs.py; then
     echo "tools/land: $1 needs its worktree checker"; return 1
   fi
   requirements=$("$rule" master "$1") || return 1
@@ -31,10 +29,7 @@ stamp_ok() {
   f=devdata/checks/$tree.pass
   [[ -f $f ]] || { echo "tools/land: no pass stamp for tree ${tree:0:12} (needs $need)"; return 1; }
   lv=$(sed -n 's/^level: //p' "$f")
-  (( $(rank "$lv") >= $(rank "$need") )) || { echo "tools/land: stamp of tree ${tree:0:12} is $lv, needs $need"; return 1; }
-  if grep -q '^emu:' <<< "$requirements" && ! grep -qE '^emu: (direct|[0-9]{8}-[0-9]{6}-[a-f0-9]{4})$' "$f"; then
-    echo "tools/land: stamp of tree ${tree:0:12} has no emulator result"; return 1
-  fi
+  "$rule" --stamp master "$1" || { echo "tools/land: stamp of tree ${tree:0:12} is $lv, needs $need (plan or environment changed)"; return 1; }
   LEVEL=$lv
 }
 
@@ -61,9 +56,9 @@ land() {
       # Core logic: the batch runs now; a dependency-only change joins the batch train.
       cl=$(tools/check_level "$old" master)
       if [[ $(head -1 <<< "$cl") == batch ]]; then
-        echo "tools/land: core change, run the replay batch now: tools/batch_job ${br##*/}"
+        echo "tools/land: replay verification required before release (tools/batch_job train --now on master)"
       elif grep -q '^batch-due:' <<< "$cl"; then
-        tools/batch_job due master > /dev/null && echo "tools/land: batch due ($(grep -c . devdata/batch_due) in the train)"
+        tools/batch_job due master || die "could not record replay requirement"
       fi
       if [[ -n $wt ]]; then
         if [[ -n $(git -C "$wt" status --porcelain 2> /dev/null) ]]; then
@@ -103,7 +98,7 @@ selftest() {
   export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
   git init -q -b master "$R"
   mkdir -p "$R/tools" "$R/i18n/fonts" "$R/src"
-  cp "$M"/tools/{check,check_level,land,i18n_font_subset} "$R/tools/"
+  cp "$M"/tools/{check,check_level,check_inputs.py,land,i18n_font_subset} "$R/tools/"
   cp "$M/.gitattributes" "$R/"
   printf '/devdata/\n/target/\n' > "$R/.gitignore"
   printf 'a = "日本"\n\n\n\n\n\nz = "語"\n' > "$R/i18n/ja.toml"
@@ -184,8 +179,12 @@ EOF
   ok '[[ $check_rc == 1 && $out == *"main checks PASS"* && $out == *"FAIL: menu_check"* && -e $T/wt-e2/devdata/emulator-ran && ! -e $emu_stamp ]]' \
     "emulator failure leaves the tree unstamped after main checks pass"
   touch "$T/wt-e2/devdata/emulator-pass"
-  ok '(cd "$T/wt-e2" && QEMU_PORT=5884 TH08_CHECK_JOB=direct tools/check emulator) && grep -Fxq "tree: $emu_tree" "$emu_stamp" && grep -Fxq "emu: direct" "$emu_stamp"' \
+  local failed_run
+  failed_run=$(find "$R/devdata/checks" -name head -exec grep -lFx "$(g "$T/wt-e2" rev-parse HEAD)" {} + | head -1)
+  failed_run=${failed_run%/head}
+  ok '(cd "$T/wt-e2" && QEMU_PORT=5884 TH08_CHECK_JOB=direct tools/check --retry "$failed_run") && grep -Fxq "tree: $emu_tree" "$emu_stamp" && grep -Fxq "emu: direct" "$emu_stamp"' \
     "emulator success stamps the exact tree"
+  ok '[[ $(grep -c stand-in "$failed_run/steps.jsonl") == 1 && $(grep -c menu_check "$failed_run/steps.jsonl") == 2 ]]' "retry runs only the failed step"
   out=$("$R/tools/land" e2)
   ok '[[ $out == *"e2 landed (light)"* && ! -d $T/wt-e2 ]]' "land accepts a direct emulator stamp"
 

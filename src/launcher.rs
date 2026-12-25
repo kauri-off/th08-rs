@@ -1888,6 +1888,20 @@ pub fn check_frame(
         screen,
         &crate::uicheck::scrolls(&ctx),
     );
+    if size == (640, 480)
+        && let View::Error(msg) = &model.view
+        && msg.contains(th08_core::scoredat::VER_LIST_NAME)
+        && model.nav.visible_actions != 3
+    {
+        issues.push(crate::uicheck::Issue {
+            kind: crate::uicheck::Kind::Clipped,
+            what: format!(
+                "only {} of 3 version error actions visible without scrolling",
+                model.nav.visible_actions
+            ),
+            rect: screen,
+        });
+    }
     if matches!(o.probe, Probe::None)
         && matches!(model.view, View::Settings | View::Error(_))
         && !model.focus_shown()

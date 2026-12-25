@@ -5,15 +5,19 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
 mkdir -p tools/batch re/tools bin
-cp "$root"/tools/{batch_job,batch_run,check_level,release_gate} tools/
+cp "$root"/tools/{batch_job,batch_run,batch_state,check_inputs.py,check_level,release_gate} tools/
 touch re/tools/localenv.sh
+echo fixture > th08.dat
+printf '/bin/\n/build/\n/target/\n/replays/\n/devdata/\n/th08.dat\n/saved-results\n' > .gitignore
 export TH08_EXT_REPLAYS="$scratch/replays" TH08_DIR="$scratch" J=1
 export PATH="$scratch/bin:$PATH" CARGO_TARGET_DIR="$scratch/build"
 unset TH08_BATCH_LIMIT TH08_BATCH_PROFILE TH08_BATCH_NORECORD TH08_BATCH_REQUIRE_CLEAN
 cat > bin/cargo <<'EOF'
 #!/bin/bash
 set -eu
+if [[ $1 == -Vv ]]; then echo "cargo test"; exit; fi
 case ${TEST_BUILD_CHANGE:-} in
+  fail) exit 1 ;;
   restore) git restore tools/batch/ref500.identical ;;
   commit) git commit -qm 'move HEAD' --allow-empty ;;
 esac
@@ -43,7 +47,7 @@ git init -q -b master
 git config user.name 'Batch test'
 git config user.email 'batch@example.invalid'
 git config commit.gpgsign false
-git add tools re
+git add tools re .gitignore
 git commit -qm baseline
 head=$(git rev-parse HEAD)
 
@@ -67,7 +71,33 @@ tools/batch_job clean
 cmp tools/batch/ref500.identical target/batch_clean/ref500/expected.txt
 tools/release_gate
 : > devdata/batch_due
-[[ $(tools/batch_job train) == "batch train: 0 due commit(s), runs at 3 (or --now)" ]]
+tools/batch_job due HEAD
+[[ ! -s devdata/batch_due ]]
+expect_exit 1 env TH08_BATCH_LIMIT=1 tools/release_gate
+expect_exit 2 env TEST_BUILD_CHANGE=fail tools/batch_job run failed-build
+expect_exit 1 tools/release_gate
+tools/batch_job run clean
+git log -1 --format='%H %s' > devdata/batch_due
+tools/release_gate
+[[ ! -s devdata/batch_due ]]
+[[ $(tools/batch_job train --now) == *reused* ]]
+[[ $(tools/batch_job another) == *reused* ]]
+expect_exit 1 env TH08_BATCH_PROFILE=ship tools/release_gate
+expect_exit 1 env RUSTFLAGS=-Copt-level=1 tools/release_gate
+echo changed > th08.dat
+expect_exit 1 tools/release_gate
+echo fixture > th08.dat
+echo changed > replays/ref500/beta/trace.txt.xz
+expect_exit 1 tools/release_gate
+echo fixture > replays/ref500/beta/trace.txt.xz
+tools/release_gate
+echo "$head FAIL later 1" >> devdata/batch_results
+expect_exit 1 tools/release_gate
+tools/batch_job run clean
+cp devdata/batch_results saved-results
+echo "$head PASS legacy 2" > devdata/batch_results
+expect_exit 1 tools/release_gate
+cp saved-results devdata/batch_results
 cp devdata/batch_results saved-results
 printf '\n' >> tools/batch/ref500.identical
 TEST_BUILD_CHANGE=restore tools/batch_job run initially-dirty
@@ -78,4 +108,32 @@ expect_exit 2 tools/batch_job run stale-job "$head"
 cmp saved-results devdata/batch_results
 printf 'alpha\n' > tools/batch/ref500.identical
 [[ $(tools/check_level | head -1) == batch ]]
+git restore tools/batch/ref500.identical
+mkdir -p crates/th08-core/src
+for n in 1 2; do
+  echo "$n" > crates/th08-core/src/game.rs
+  git add crates
+  git commit -qm change
+  tools/batch_job due HEAD
+done
+[[ $(wc -l < devdata/batch_due) == 2 ]]
+expect_exit 1 tools/release_gate
+[[ $(tools/batch_job train) == *"runs at 3"* ]]
+TH08_BATCH_LIMIT=1 tools/batch_job train --now
+[[ $(wc -l < devdata/batch_due) == 2 ]]
+tools/batch_job train --now
+[[ ! -s devdata/batch_due ]]
+tools/release_gate
+echo dirty > extra
+expect_exit 1 tools/release_gate
+rm extra
+git switch -qc other
+git commit -qm unrelated --allow-empty
+other=$(git rev-parse HEAD)
+expect_exit 2 tools/batch_job train --now
+git switch -q master
+tools/batch_job due "$other"
+expect_exit 1 tools/release_gate
+tools/batch_job run preserve
+grep -q "^$other " devdata/batch_due
 echo 'batch tests passed'

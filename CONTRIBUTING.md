@@ -32,30 +32,42 @@ agents alike. Parity rules for logic and drawing: [docs/PARITY_POLICY.md](docs/P
 
 ## Checks
 
-`tools/check_level` reads your diff and names the check it needs; [tools/README.md](tools/README.md) lists every
-tool and who can run it.
+Use `tools/check_level [BASE [TIP]]` to see the plan. It compares two commits when both are given.
+Otherwise it includes uncommitted changes and untracked files against BASE (default HEAD).
+Use `tools/check --quick` during development. For a single affected step use, for example,
+`tools/check --quick targeted`, `tools/check --quick jvm` or `tools/check --quick ui`.
+These runs never grant a landing stamp.
 
-| Level | When | What to run | Needs |
-|---|---|---|---|
-| `light` | app, launcher, platform, docs, xtask | the CI set below | nothing |
-| `full` | th08-core / -formats / -out / -render / -tools, `specs/data/`, settings | the CI set plus `tools/arch_check` | your game files |
-| `batch` | core logic, build flags, toolchain, th08-core / -formats / -out's dependency tree | `full` plus the replay batch | the replay sets (maintainer) |
+| Level | Changes | Checks |
+|---|---|---|
+| `docs` | README and documentation only | Diff whitespace and new relative Markdown links |
+| `targeted` | Localization, launcher, Android and import paths | Relevant Rust and JVM tests, font and translation checks, UI layouts and device scenarios as listed |
+| `version` | Only matching th08 version lines in Cargo.toml and Cargo.lock, with a verified full or batch base | Locked metadata, version and update tests, tag consistency and increasing Android versionCode |
+| `light` | Other app and tooling changes, dependencies outside the core tree | Formatting, audit, Clippy, static rules and workspace tests. Dependency changes also check compilation, WebAssembly and Android |
+| `full` | Rendering, settings, game data and tools, a version bump without a compatible base | Build, lint, test with game data, compare sessions, demos and pilot replays |
+| `batch` | Game logic, formats, replay verification, build flags, toolchain or core dependency tree | Full checks now and the complete fixed replay corpus before release |
 
-A th08-render change also prints a `pixels:` line: see [Changing the renderer](#changing-the-renderer). A dependency
-change that leaves the th08-core / -formats / -out tree alone is `full` plus a `batch-due:` line: the maintainer's
-batch train runs the replay batch for several such commits at once.
+Mixed changes keep the stricter level and applicable extra checks. `pixels:` requires the renderer checks below.
+`batch-due:` defers a non-core dependency update to a shared replay run. Uncertain dependency graphs require
+the full batch. A version bump must leave all other bytes of both files unchanged for the shortcut.
+Release packages are still built, signed and verified.
 
-**The CI set** (`.github/workflows/check.yml`, every push to `master` and every pull request; run it locally the same
-way): `cargo fmt --check`, `cargo deny check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace`, `cargo check --workspace --lib --target wasm32-unknown-unknown`, `tools/android_check`,
-`tools/fmath_xplat/run.sh`, `python3 tools/spec_refs.py`, `tools/core_deps`, `tools/emit_rule` and
-`tools/doc_pointers`. CI has no game data and no GPU: tests that need them print `skipped: <test>: <why>` on stderr
-and pass. With `TH08_DIR=/path/to/game` they run; `TH08_REQUIRE_DATA=1` turns every such skip into a failure
-(arch_check sets it).
+**CI.** [The workflow](.github/workflows/check.yml) plans the actual push or pull request. Documentation-only
+changes check links and whitespace. Focused changes run their tests, including JVM checks for Android.
+Other changes run formatting, cargo-deny, Clippy, workspace tests, WebAssembly, Android, cross-platform
+floating-point checks, specification references and repository rules. UI and JVM checks also run when
+required in a mixed change. The emulator and real replay data stay local.
+Tests needing data or a GPU can skip in CI. Set `TH08_DIR` and `TH08_REQUIRE_DATA=1` to make skips fail.
 
 **Writing tests.** Extend an existing table or test before adding a new one, and test each behaviour at one layer. No
 sleeps or wall-clock waits: use the frame counter or a mock clock. A test that asserts game behaviour cites its spec section;
 values copied from a trace or from the code under test prove nothing.
+
+**Architecture reference.** On the clean baseline commit run `tools/arch_check freeze DIR`. The maintainer
+uses the main checkout's `devdata/arch_ref`. The reference records the source tree, toolchain, input fingerprints
+and digest list. A matching freeze reuses its results. Missing metadata, a changed tree, different inputs or
+a different toolchain require a fresh freeze. Use a separate directory for filtered runs. When migrating
+an old reference, freeze the original baseline in a fresh directory and compare the results before replacing it.
 
 **arch_check** (`tools/arch_check freeze DIR` on the commit before your change, then `tools/arch_check run DIR`)
 is a port-vs-port check: it builds, runs the CI set's lints and the tests with game data, then replays the seven
@@ -73,10 +85,18 @@ Each listed session must be present and reproduce its reference trace. Keep `met
 The original draw logs are for manual investigation and can be generated from a saved session with
 `re/tools/play_session.sh /path/to/session --drawlog --out /path/to/scratch`.
 
-Run the full replay batch with `tools/batch_job NAME`.
-Set `TH08_BATCH_LIMIT=1` for one recording from each set. Limited runs and runs with uncommitted tracked
-changes do not qualify for `tools/release_gate`. Per-recording reports and the checked commit are under
-`target/batch_NAME/`. The CI check `tools/test_batch` exercises the scripts with synthetic recordings.
+**Replay scheduling.** Use `tools/batch_job NAME` to check the current clean commit. The tools reuse
+a complete compatible PASS. Use `tools/batch_job run NAME` for an intentional fresh run. The profile, build
+environment, compiler, game inputs, manifests and recordings must match. A later failure invalidates a pass.
+Legacy results without input metadata cannot qualify. Dirty, interrupted or limited runs do not grant coverage.
+`TH08_BATCH_LIMIT=1` selects one recording per set. Reports and the checked commit are in `target/batch_NAME/`.
+
+For `batch-due:` the landing tool records the merged commit. For manual merges run
+`tools/batch_job due COMMIT`. A successful full run covers queued ancestors on the same history.
+The train combines three pending commits by default. During feature work, keep these queued until the candidate
+is integrated. Run `tools/release_gate` on that candidate. If coverage is missing, run
+`tools/batch_job train --now` on master, then check the gate again. Independent branches stay pending.
+`tools/test_batch`, `tools/test_checks` and `tools/land --selftest` exercise these rules with disposable fixtures.
 
 Windowed binaries in automated runs go through `tools/offscreen <cmd>`, wine through `tools/wine_headless` with a
 throwaway `WINEPREFIX`.
@@ -129,10 +149,17 @@ with `live: true` is shown in the in-game port menu, which only writes `Settings
 
 ### Worktree checks
 
-Run `tools/check NAME` from a clean worktree to check its committed tree. A successful check records
-a tree stamp in the main checkout's gitignored `devdata/checks/` after the main checks and any
-required emulator check pass. Set `QEMU_PORT` to the emulator port if the check requires Android.
-The main checkout can use the stamp with `tools/land BRANCH`.
+Run `tools/check NAME` from a clean worktree for the final commit. A pass records the tree, head, plan and
+environment in the main checkout's `devdata/checks/`. Each run keeps command durations and exit codes in
+`steps.jsonl`. After a failure use `tools/check --retry DIR` with the printed run directory. Completed steps are
+reused only with the same commit, plan and environment. After edits, run the affected tests and check the new
+commit. `tools/land BRANCH` verifies the same plan before fast-forwarding.
+
+`android:` runs `tools/android/jvm_check`. `emu: import_check` uses synthetic files to check a local ZIP,
+the version warning and the read-only document provider. `emu: menu_check` needs the game files.
+Set `QEMU_PORT` to the emulator console port and `ANDROID_AVD_HOME` if needed. The device checks use the
+headless th08dbg AVD. With `tools/check --prepare NAME`, the main and emulator jobs can be dispatched
+separately. Both must finish before the stamp is published.
 
 The CJK font subset `i18n/fonts/*.otf` is generated (`tools/i18n_font_subset`); `.gitattributes` names a merge driver
 that regenerates it instead of conflicting. Register it once per clone with `tools/land --setup`.

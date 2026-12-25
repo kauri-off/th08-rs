@@ -114,6 +114,9 @@ pub fn apk(
         Channel::Debug => "debug",
         Channel::Release | Channel::Dev => "release",
     };
+    fs::create_dir_all(root.join("target/android"))?;
+    let lock = fs::File::create(root.join("target/android/gradle.lock"))?;
+    lock.lock()?;
     let task = format!("assemble{}{}", variant[..1].to_uppercase(), &variant[1..]);
     util::run(
         Command::new(root.join("android").join(if cfg!(windows) {

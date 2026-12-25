@@ -1,0 +1,11 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/../.."
+out=$(realpath -m "${1:-target/android/import_check}")
+mkdir -p "$out"
+tmp=$(mktemp -d "$out/files.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+export QEMU_PORT=${QEMU_PORT:?set the emulator console port}
+env -u TH08_DIR cargo run --locked -q -p th08-tools --bin uishots -- --import-fixture="$tmp/fixtures"
+TH08_ANDROID_PROFILE=dev cargo xtask dist --target android-apk --channel debug --debug-key --abi x86_64 --assets none --out "$tmp/import.apk"
+python3 tools/android/import_probe.py "$tmp" "$out"

@@ -22,6 +22,8 @@ struct Cli {
 enum Cmd {
     /// Build one package into target/dist/ (th08-<ver>-<target>[-dev|-debug][-assets[-packed]]).
     Dist(DistArgs),
+    /// Print the package version and Android versionCode without building a package.
+    Version,
 }
 
 #[derive(clap::Args)]
@@ -125,6 +127,11 @@ impl Target {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Dist(a) => dist(&a),
+        Cmd::Version => {
+            let v = util::build_version()?;
+            println!("{} {}", v.name, v.code);
+            Ok(())
+        }
     }
 }
 
