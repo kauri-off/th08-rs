@@ -18,7 +18,7 @@
   <string name="data_imported_no_music">Импортированы без музыки: импортируйте и thbgm.dat</string>
   <string name="data_imported_detail">Файлы игры проверены и преобразованы (th08.pak, thbgm.pak). Они хранятся в личном хранилище приложения:\n%s\n\nВыбранные файлы не изменены, их можно удалить.</string>
   <string name="data_missing">Нет файлов: нажмите «Импортировать файлы игры»</string>
-  <string name="data_missing_detail">Нажмите «Импортировать файлы игры» и выберите th08.dat и thbgm.dat (или th08.pak и thbgm.pak) из папки Imperishable Night, где бы они ни были: «Загрузки», USB-накопитель, облако. Выберите оба файла сразу (долгое нажатие на первом). Приложение проверит их, преобразует в свой формат и сохранит в личном хранилище.</string>
+  <string name="data_missing_detail">Нажмите «Импортировать файлы игры» и выберите th08.dat и thbgm.dat (или th08.pak и thbgm.pak) из папки Imperishable Night 1.00d, где бы они ни были: «Загрузки», USB-накопитель, облако. Выберите оба файла сразу (долгое нажатие на первом). Приложение проверит их, преобразует в свой формат и сохранит в личном хранилище.</string>
   <string name="import_files">Импортировать файлы игры</string>
   <string name="import_again">Импортировать заново</string>
   <string name="import_remove">Удалить файлы игры</string>
