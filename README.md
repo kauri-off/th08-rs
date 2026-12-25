@@ -25,6 +25,8 @@ the game: the port reads `th08.dat` and `thbgm.dat` from it.
    private storage (Android: uninstalling deletes them).
 5. **Translations:** the **Translations** panel in the launcher downloads one from Touhou Patch Center and builds the
    pack on your device from your game data; then choose it in **Game text language**.
+   On Android, open **th08** in the system file picker to copy individual files. To install a local translation,
+   choose **Import a translation ZIP** in **Settings → Language**.
 
 Android builds come in three channels: `release` (`org.th08.port`) is the one on GitHub; `dev` and `debug` are local
 builds. Details, exact paths and controls: [docs/PLAYING.md](docs/PLAYING.md).

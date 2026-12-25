@@ -375,6 +375,8 @@ class LauncherStatsTest {
         }""")
         val state = mutableStateOf(PackState())
         val actions = object : LauncherActions by Actions {
+            var imports = 0
+            override fun packImport() { imports++ }
             var attempts = 0
             override fun packList() {
                 if (++attempts == 1) state.value = reply("null")
@@ -388,7 +390,14 @@ class LauncherStatsTest {
         }
         navigate(R.string.nav_settings)
         label(R.string.section_language).performClick()
-        label(R.string.tr_server).performClick()
+        label(R.string.tr_import).performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(1, actions.imports)
+            state.value = PackState(busy = "ZIP")
+        }
+        label(R.string.tr_import).assertIsNotEnabled()
+        compose.runOnIdle { state.value = PackState() }
+        label(R.string.tr_server).performScrollTo().performClick()
         compose.onNodeWithText(error).assertIsDisplayed()
         label(R.string.retry).performClick()
         compose.runOnIdle { assertEquals(2, actions.attempts) }

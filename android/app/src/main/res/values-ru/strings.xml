@@ -52,6 +52,11 @@
   <string name="tr_missing">%1$s (не установлен: оригинальный текст)</string>
   <string name="tr_server">Скачать перевод</string>
   <string name="tr_server_summary">Языки с Touhou Patch Center</string>
+  <string name="tr_import">Импортировать перевод из ZIP</string>
+  <string name="tr_import_summary">Пакет с pack.toml или папка lang_xx из thcrap</string>
+  <string name="tr_importing">Импорт перевода…</string>
+  <string name="tr_imported">Перевод %s импортирован. Выберите его в настройке «Язык текста в игре».</string>
+  <string name="data_browse">В системном окне выбора файлов Android выберите это приложение, чтобы просмотреть и скопировать сохранения, повторы, пакеты игры и переводы. Импортируйте файлы через лаунчер.</string>
   <string name="tr_loading">Загрузка списка языков…</string>
   <string name="tr_filter">Фильтр</string>
   <string name="tr_install">Скачать</string>

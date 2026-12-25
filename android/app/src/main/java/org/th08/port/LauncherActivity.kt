@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.provider.Settings
 import android.util.Log
 import android.provider.OpenableColumns
@@ -35,13 +36,16 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.runtime.LaunchedEffect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 
 private const val ONCE_KEYS = "once_keys"
 private const val ONCE_VALUES = "once_values"
@@ -62,6 +66,7 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
     private var packs by mutableStateOf(PackState())
     private var savesGameRunning by mutableStateOf(false)
     private var exportDoc: (String) -> Unit = {}
+    private var importTranslationDoc: () -> Unit = {}
     private var importDoc: () -> Unit = {}
     private lateinit var replayLibrary: ReplayLibrary
     private var exportReplayDoc: (String) -> Unit = {}
@@ -152,6 +157,10 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
                 exportReplayDoc = { name -> rpyExp.launch(name) }
                 importReplayDocs = { rpyImp.launch(arrayOf("application/octet-stream", "*/*")) }
                 importDoc = { imp.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) }
+                val translation = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                    if (uri != null) importTranslation(uri)
+                }
+                importTranslationDoc = { translation.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) }
                 val saveState = saveTransfers.state
                 val saveCommit = saveTransfers.commit
                 val replayCommit = saveTransfers.replayCommit
@@ -431,7 +440,8 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
         val req = JSONObject(request(op, code)).also(extra).toString()
         packCommand++
         packs = runCatching { PackState.parse(Packs.call(req)) }
-            .getOrElse { PackState(outcome = PackOutcome.Failed(code, it.message ?: it.toString())) }
+            .getOrElse { packs.copy(busy = null, outcome = PackOutcome.Failed(code, it.message ?: it.toString())) }
+        if (packs.busy == null && op in listOf("import", "install") && packs.outcome is PackOutcome.Installed) packRevision++
     }
 
     override fun packList() = packCall("list")
@@ -441,19 +451,42 @@ class LauncherActivity : ComponentActivity(), LauncherActions {
         if (packs.outcome is PackOutcome.Removed) packRevision++
     }
 
-    // The importer reads th08.pak / th08.dat: a bundled asset by descriptor (stored, noCompress), else the folder.
-    override fun packInstall(code: String) {
-        val asset = listOf("th08.pak", "th08.dat").firstOrNull { n -> assets.list("")?.contains(n) == true }
-        if (asset == null) return packCall("install", code)
-        val afd = runCatching { assets.openFd(asset) }.getOrNull() ?: return packCall("install", code)
-        val fd = afd.parcelFileDescriptor.dup().detachFd()
-        packCall("install", code) { r ->
-            r.put("fd", fd)
-            r.put("off", afd.startOffset)
-            r.put("len", afd.length)
-            r.put("name", asset)
+    override fun packImport() = importTranslationDoc()
+
+    private fun importTranslation(uri: Uri) {
+        lifecycleScope.launch {
+            var picked: ParcelFileDescriptor? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    picked = contentResolver.openFileDescriptor(uri, "r") ?: throw IOException("Cannot open ZIP")
+                }
+                if (packs.busy == null) startPack("import", "ZIP", requireNotNull(picked))
+            } catch (e: IOException) {
+                packs = packs.copy(outcome = PackOutcome.Failed("ZIP", e.message ?: e.toString()))
+            } catch (e: SecurityException) {
+                packs = packs.copy(outcome = PackOutcome.Failed("ZIP", e.message ?: e.toString()))
+            } finally {
+                picked?.close()
+            }
         }
-        afd.close()
+    }
+
+    override fun packInstall(code: String) = startPack("install", code)
+
+    private fun startPack(op: String, code: String, zip: ParcelFileDescriptor? = null) {
+        val asset = listOf("th08.pak", "th08.dat").firstOrNull { n -> assets.list("")?.contains(n) == true }
+        val afd = asset?.let { runCatching { assets.openFd(it) }.getOrNull() }
+        afd.use {
+            packCall(op, code) { r ->
+                if (afd != null) {
+                    r.put("fd", afd.parcelFileDescriptor.dup().detachFd())
+                    r.put("off", afd.startOffset)
+                    r.put("len", afd.length)
+                    r.put("name", asset)
+                }
+                if (zip != null) r.put("zip_fd", zip.detachFd())
+            }
+        }
     }
 
     // assets/packs/lang_xx of a personal build into filesDir/packs: once per pack id, then again only when the APK's

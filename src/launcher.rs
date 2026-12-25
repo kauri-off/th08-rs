@@ -1232,6 +1232,9 @@ fn job_ui(ui: &mut egui::Ui, lang: Lang, st: &crate::translations::State) {
                 i18n::ui_fmt(lang, "tr_done", &[("lang", l), ("pct", &pct)]),
             );
         }
+        Some(Outcome::Imported { lang: l }) => {
+            ui.colored_label(theme::SUCCESS, l);
+        }
         Some(Outcome::Removed { lang: l }) => {
             ui.label(i18n::ui_fmt(lang, "tr_removed", &[("lang", l)]));
         }

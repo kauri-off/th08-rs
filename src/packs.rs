@@ -371,7 +371,7 @@ fn read_zip(r: impl std::io::Read + std::io::Seek) -> anyhow::Result<Vec<(String
     read_zip_capped(r, MAX_PACK_TOTAL, MAX_PACK_FILES)
 }
 
-fn read_zip_capped(
+pub(crate) fn read_zip_capped(
     r: impl std::io::Read + std::io::Seek,
     max_total: u64,
     max_files: usize,

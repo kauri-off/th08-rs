@@ -55,10 +55,13 @@ and keeps them in its private storage; the picked files are not changed and can 
 | downloaded translations (`packs/`) | `%APPDATA%\th08\packs\` | `~/.config/th08/packs/` | `/data/user/0/org.th08.port/files/packs/` |
 
 - Desktop: the `save_dir` setting (`th08 --help`) moves `score.dat`, `th08.cfg` and the replays elsewhere.
-- Android: this is the app's private storage. Other apps and a file manager cannot see it, and **uninstalling the
-  app deletes it**, saves included. Before you uninstall, switch to another build (a different signing key, an older
-  version) or move to a new phone, use **Export saves** in the launcher's Saves section and keep the zip; **Import
-  saves** puts it back.
+- On Android, open the system file picker's side menu and choose **th08**. You can browse and copy individual
+  saves, settings, replays, installed translations and the converted game files in `game/`. This view is read-only.
+  Use the original `.dat` files you picked earlier if another tool needs them. Keep those originals separately.
+- **Uninstalling the Android app deletes its private files.** Before switching phones or builds, quit the game,
+  open **Settings → Game & app → Saves → Export saves** and keep the ZIP outside the app. **Import saves** restores
+  it. Enable **Also import the settings** to restore launcher settings too. Individual `.rpy` files can be imported
+  or exported from **Replays**.
 - Android Auto Backup (when it is on in the phone's settings) backs up `score.dat`, `th08.cfg`, `port.cfg` and
   `replay/` only, never the game files or translations, and restores them when the same app is installed again.
   It does not carry saves to a build signed with another key; export them for that. On Android 10 and newer the
@@ -77,6 +80,20 @@ launcher's Language section and download one: the port fetches the translation f
 Then pick it in **Game text language** (or leave it at "Same as the screens"). Installed packs can be updated and
 removed in the same panel. The browser build does the same with the game files selected in the page and keeps the
 packs in the site's storage.
+
+### Local translations on Android
+
+In **Settings → Language → Import a translation ZIP**, select one of these archives.
+
+- A presentation pack with `pack.toml` and its text or image files at the pack's usual paths. You can zip the
+  pack folder or its contents.
+- A single thcrap language folder such as `lang_fr/`, including its `th08/` files. Import the original game data
+  first so the launcher can convert the translation. Only the files in the ZIP are used. For translations that
+  depend on other languages, use **Download a translation** to include the base languages.
+
+Select the imported language in **Game text language**. To replace a translation for the same language, keep a
+copy and remove the installed one first. ZIPs are limited to 128 MiB compressed and expanded, with up to 8192
+entries. The importer supports text and visual replacements. It cannot run executable mods or replace game logic.
 
 The launcher and the in-game port menu themselves come in Japanese, English and Russian (**Language** setting).
 

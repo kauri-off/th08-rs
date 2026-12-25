@@ -17,6 +17,12 @@
         <category android:name="android.intent.category.LAUNCHER"/>
       </intent-filter>
     </activity>
+    <provider android:name=".GameDocuments" android:authorities="${applicationId}.documents"
+        android:exported="true" android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
+      <intent-filter>
+        <action android:name="android.content.action.DOCUMENTS_PROVIDER"/>
+      </intent-filter>
+    </provider>
     <receiver android:name=".UpdateReceiver" android:exported="false"/>
     <!-- Replay share (Replays.kt): read-only copies in cache/share. -->
     <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.files"

@@ -54,6 +54,11 @@
   <string name="tr_missing">%1$s (not installed: original text)</string>
   <string name="tr_server">Download a translation</string>
   <string name="tr_server_summary">Languages from Touhou Patch Center</string>
+  <string name="tr_import">Import a translation ZIP</string>
+  <string name="tr_import_summary">A pack with pack.toml or a thcrap lang_xx folder</string>
+  <string name="tr_importing">Importing translation…</string>
+  <string name="tr_imported">%s imported. Select it in Game text language.</string>
+  <string name="data_browse">In the Android file picker, choose this app to browse and copy saves, replays, game packs and translations. Use the launcher to import files.</string>
   <string name="tr_loading">Loading the language list…</string>
   <string name="tr_filter">Filter</string>
   <string name="tr_install">Download</string>

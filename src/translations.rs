@@ -48,6 +48,7 @@ impl Data {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
     Installed { lang: String, percent: f64 },
+    Imported { lang: String },
     Removed { lang: String },
     Failed { lang: String, error: String },
 }
@@ -258,6 +259,9 @@ impl Manager {
     }
 }
 
+#[cfg(unix)]
+mod local;
+
 #[cfg(target_arch = "wasm32")]
 mod web;
 
@@ -315,9 +319,7 @@ impl Progress for Building<'_> {
     }
 }
 
-// The Android settings screen's calls (JNI `Packs.call`): one JSON request, one JSON reply.
-// `{"op": "status" | "list" | "install" | "remove", "config": DIR, "dir": GAME_DIR?, "code": "en"?,
-//   "fd": N?, "off": N?, "len": N?, "name": "th08.pak"?}`; the reply always carries the state and the installed packs.
+// Android Packs.call accepts a game asset fd and, for local imports, a separate zip_fd.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge {
     use super::{Data, Manager, Outcome};
@@ -327,16 +329,17 @@ pub mod bridge {
 
     static MANAGER: Mutex<Option<Manager>> = Mutex::new(None);
 
+    #[cfg(unix)]
+    fn descriptor(value: &Value) -> Option<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd as _;
+        let fd = i32::try_from(value.as_u64()?).ok()?;
+        // SAFETY: the Android caller transfers ownership with detachFd.
+        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+
     fn data(r: &Value) -> Option<Data> {
         #[cfg(unix)]
-        if let Some(fd) = r["fd"]
-            .as_i64()
-            .and_then(|f| i32::try_from(f).ok())
-            .filter(|&f| f >= 0)
-        {
-            use std::os::fd::FromRawFd as _;
-            // SAFETY: the caller hands over a detached descriptor it no longer uses (ParcelFileDescriptor.detachFd).
-            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        if let Some(fd) = descriptor(&r["fd"]) {
             return Some(Data::Fd {
                 fd,
                 off: r["off"].as_u64().unwrap_or(0),
@@ -353,6 +356,7 @@ pub mod bridge {
             Outcome::Installed { lang, percent } => {
                 json!({"kind": "installed", "lang": lang, "percent": percent})
             }
+            Outcome::Imported { lang } => json!({"kind": "imported", "lang": lang}),
             Outcome::Removed { lang } => json!({"kind": "removed", "lang": lang}),
             Outcome::Failed { lang, error } => {
                 json!({"kind": "failed", "lang": lang, "error": error})
@@ -409,6 +413,11 @@ pub mod bridge {
         let code = r["code"].as_str().unwrap_or("");
         let accepted = match r["op"].as_str().unwrap_or("status") {
             "list" => m.load_list(),
+            #[cfg(unix)]
+            "import" => {
+                let game = data(&r);
+                descriptor(&r["zip_fd"]).is_some_and(|fd| m.import_zip(fd.into(), game))
+            }
             "install" => data(&r).is_some_and(|d| m.install(code, d)),
             "remove" => m.remove(code),
             _ => true,

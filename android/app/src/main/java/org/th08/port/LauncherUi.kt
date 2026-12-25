@@ -186,6 +186,7 @@ interface LauncherActions {
     fun pick(r: Setting)
     fun play()
     fun packList() {}
+    fun packImport() {}
     fun packInstall(code: String) {}
     fun packRemove(code: String) {}
     fun saveExport() {}
@@ -809,6 +810,7 @@ private fun CategoryPage(cat: Category, state: LazyListState, data: GameData, ac
                 Column {
                     Header(str(R.string.saves_title))
                     SavesBlock(act)
+                    Text(str(R.string.data_browse), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp))
                 }
             }
             item("version") {
@@ -1186,13 +1188,17 @@ private fun TranslationsBlock(act: LauncherActions) {
             if (st.server == null) act.packList()
             list = true
         })
+        ShellRow(str(R.string.tr_import), str(R.string.tr_import_summary),
+            modifier = Modifier.clickable(enabled = !busy, onClick = act::packImport))
         if (busy || st.outcome != null) {
             val title = when {
+                st.busy == "ZIP" -> str(R.string.tr_importing)
                 st.busy == "" -> str(R.string.tr_loading)
                 st.busy != null && st.building -> str(R.string.tr_building, st.busy)
                 st.busy != null -> str(R.string.tr_working, st.busy, st.done, st.total)
                 else -> when (val o = st.outcome) {
-                    is PackOutcome.Installed -> str(R.string.tr_done, o.lang, String.format(Locale.ROOT, "%.1f", o.percent))
+                    is PackOutcome.Installed -> if (o.percent == null) str(R.string.tr_imported, o.lang)
+                        else str(R.string.tr_done, o.lang, String.format(Locale.ROOT, "%.1f", o.percent))
                     is PackOutcome.Removed -> str(R.string.tr_removed, o.lang)
                     is PackOutcome.Failed -> str(R.string.tr_failed, o.lang, o.error)
                     null -> ""

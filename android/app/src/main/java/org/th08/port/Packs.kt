@@ -33,7 +33,7 @@ data class ServerPack(val code: String, val title: String, val estimate: Double,
                       val revision: String)
 
 sealed interface PackOutcome {
-    data class Installed(val lang: String, val percent: Double) : PackOutcome
+    data class Installed(val lang: String, val percent: Double?) : PackOutcome
     data class Removed(val lang: String) : PackOutcome
     data class Failed(val lang: String, val error: String) : PackOutcome
 }
@@ -73,6 +73,7 @@ data class PackState(
                 outcome = out?.let {
                     when (it.getString("kind")) {
                         "installed" -> PackOutcome.Installed(it.getString("lang"), it.getDouble("percent"))
+                        "imported" -> PackOutcome.Installed(it.getString("lang"), null)
                         "removed" -> PackOutcome.Removed(it.getString("lang"))
                         else -> {
                             val lang = it.getString("lang")

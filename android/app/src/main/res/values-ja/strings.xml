@@ -52,6 +52,11 @@
   <string name="tr_missing">%1$s（未インストール: オリジナルのテキスト）</string>
   <string name="tr_server">翻訳をダウンロード</string>
   <string name="tr_server_summary">Touhou Patch Center の言語</string>
+  <string name="tr_import">翻訳 ZIP をインポート</string>
+  <string name="tr_import_summary">pack.toml を含むパック、または thcrap の lang_xx フォルダ</string>
+  <string name="tr_importing">翻訳をインポートしています…</string>
+  <string name="tr_imported">%s をインポートしました。ゲーム内テキストの言語で選択してください。</string>
+  <string name="data_browse">Android のファイル選択画面でこのアプリを選ぶと、セーブデータ、リプレイ、ゲームのパック、翻訳を閲覧・コピーできます。取り込みにはランチャーを使ってください。</string>
   <string name="tr_loading">言語の一覧を読み込み中…</string>
   <string name="tr_filter">絞り込み</string>
   <string name="tr_install">ダウンロード</string>
