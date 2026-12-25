@@ -120,7 +120,7 @@ def main_checks():
     if "math" in flags:
         step("fmath", "tools/fmath_xplat/run.sh")
     if level in ("full", "batch"):
-        step("build", "cargo", "build", "--locked", "--release", "--workspace")
+        step("build", "tools/arch_check", "build")
         step("data-tests", "tools/arch_check", "test")
         step("compare", "tools/arch_check", "compare", str(checks.parent / "arch_ref"))
 
@@ -134,7 +134,8 @@ def publish(part):
             return
         emu = (run / "emu").read_text() if devices else "none"
         info = dict(level=level, tree=tree, head=head, plan=key, context=context, branch=git("branch", "--show-current"),
-                    name=name, fake=str(bool(os.getenv("TH08_CHECK_FAKE"))), jobs=(run / "main").read_text(), time=time.strftime("%Y-%m-%dT%H:%M:%S%z"), emu=emu)
+                    name=name, fake=str(bool(os.getenv("TH08_CHECK_FAKE"))), jobs=(run / "main").read_text(),
+                    time=time.strftime("%Y-%m-%dT%H:%M:%S%z"), emu=emu)
         tmp = run / "stamp"
         tmp.write_text("".join(f"{k}: {v}\n" for k,v in info.items()))
         tmp.replace(stamp)
@@ -180,7 +181,9 @@ if quick:
             step(device, "tools/android/" + device, str(run / device))
     require(not selected - seen, f"steps outside this plan: {sorted(selected - seen)}")
     sys.exit(0)
-key, context = subprocess.check_output(["tools/check_level", "--key", base, head], text=True).split()
+key_result = subprocess.run(["tools/check_level", "--key", base, head], text=True, stdout=subprocess.PIPE)
+require(key_result.returncode == 0, "could not verify the plan inputs")
+key, context = key_result.stdout.split()
 if mode in (["run"], ["emu"]):
     fields = sys.argv[2:]
     if mode == ["run"]:
@@ -202,7 +205,7 @@ else:
     else:
         name = args.name
         require(name and "\n" not in name, "provide a check name")
-        if subprocess.run(["tools/check_level", "--stamp", base, head]).returncode == 0:
+        if stamp.exists() and subprocess.run(["tools/check_level", "--stamp", base, head]).returncode == 0:
             print("tools/check: already passed", stamp, file=sys.stderr)
             sys.exit(0)
         run = Path(tempfile.mkdtemp(prefix="run.", dir=checks))
@@ -223,6 +226,8 @@ if (run / "steps.jsonl").exists():
         row = json.loads(line)
         if row["rc"] == 0:
             passed.add(row["step"])
+        else:
+            passed.discard(row["step"])
 if mode != ["emu"]:
     main_checks()
     publish("main")

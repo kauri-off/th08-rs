@@ -107,6 +107,11 @@ def check():
     run("cargo", "generate-lockfile", "--offline")
     deps = commit()
     expect("light", "batch-due:", "deps:", revs=(parent, deps))
+    link = Path("devdata/tmp")
+    link.symlink_to(link.parent.resolve(), target_is_directory=True)
+    if "batch-due:" not in run("tools/check_level", parent, deps, TMPDIR=str(link.absolute())):
+        raise RuntimeError("symlinked temporary directory changed the dependency plan")
+    link.unlink()
     with Path("crates/th08-core/Cargo.toml").open("a") as out:
         out.write('[dependencies]\nextra = {path="../extra"}\n')
     run("cargo", "generate-lockfile", "--offline")

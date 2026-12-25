@@ -99,7 +99,7 @@ def dependency_scope():
             text = subprocess.check_output(["cargo", "tree", "--locked", "--offline", "--target", "all",
                 "-e", "normal,build", "-p", "th08-core", "-p", "th08-formats", "-p", "th08-out",
                 "--prefix", "depth", "-f", "{p} {f}"], cwd=root, text=True)
-            return text.replace(str(root), "<workspace>")
+            return text.replace(str(root.resolve()), "<workspace>")
         return "batch" if core(old) != core(new) else "deps"
 
 

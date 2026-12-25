@@ -48,10 +48,21 @@ mode=${1:-} dir=${2:-}
 FAST=${FAST:-}; SCOPE=${SCOPE:-}; [[ $mode == freeze ]] && FAST= SCOPE=
 [[ -z $SCOPE || $SCOPE == logic ]] || { echo "unknown SCOPE=$SCOPE"; exit 2; }
 [[ $SCOPE == logic ]] && FAST=1
-[[ $mode == test || (($mode == freeze || $mode == run || $mode == compare || $mode == identity) && -n $dir) ]] || { sed -n 2,7p "$0"; exit 2; }
+[[ $mode == test || $mode == build || (($mode == freeze || $mode == run || $mode == compare || $mode == identity) && -n $dir) ]] || { sed -n 2,7p "$0"; exit 2; }
 [[ -n $TH08_DIR ]] || { echo "arch_check: no game data: set TH08_DIR (or TH08_GAME_SRC in packaging/local/local.env)"; exit 2; }
-[[ $mode == test || $mode == freeze || -f $dir/digests.txt ]] || { echo "arch_check: no reference in $dir: make one with \`tools/arch_check freeze $dir\` on the commit before the change"; exit 2; }
+[[ $mode == test || $mode == build || $mode == freeze || -f $dir/digests.txt ]] || { echo "arch_check: no reference in $dir: make one with \`tools/arch_check freeze $dir\` on the commit before the change"; exit 2; }
 find "$TH08_DIR" -maxdepth 1 -iname th08.dat 2> /dev/null | grep -q . || { echo "arch_check: no th08.dat in TH08_DIR=$TH08_DIR"; exit 2; }
+release_build() {
+  local log
+  log=$(cargo build --locked --release --workspace 2>&1) || { echo "$log"; return 1; }
+  if grep -E '^(warning|error)' <<< "$log"; then return 1; fi
+  echo "build ok, 0 warnings"
+}
+if [[ $mode == build ]]; then
+  cd "$ROOT" || exit 2
+  release_build
+  exit $?
+fi
 if [[ $mode == test ]]; then
   cd "$ROOT" || exit 2
   TH08_REQUIRE_DATA=1 exec timeout -k 10 1800 cargo test --locked -q --release --workspace
@@ -168,9 +179,7 @@ fi
 fail=0
 if [[ $mode == run ]]; then
   cargo fmt --all --check > /dev/null 2>&1 && echo "fmt ok" || { echo "fmt FAILED"; fail=1; }
-  log=$(cargo build --locked --release --workspace 2>&1) || { echo "$log"; exit 1; }
-  w=$(grep -cE '^(warning|error)' <<< "$log")
-  [[ $w == 0 ]] && echo "build ok, 0 warnings" || { echo "build: $w warnings/errors"; fail=1; }
+  release_build || exit 1
   # Clippy wall: every target, any warning fails. CLIPPY_PENDING lists files whose warnings are counted, not failed;
   # empty = `cargo clippy … -- -D warnings`.
   CLIPPY_PENDING=${CLIPPY_PENDING-}

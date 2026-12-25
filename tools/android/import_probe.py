@@ -11,6 +11,8 @@ def probe(emu, out):
     emu.sh("wm size 1080x2400; wm density 420; wm user-rotation lock 0; settings put system font_scale 1")
     emu.sh(f"""run-as {PKG} sh -c 'mkdir -p files && echo language = en > files/port.cfg'""")
     emu.adb("push", out / "fixtures/th08-test-fr.zip", out / "fixtures/th08.dat", "/sdcard/Download/")
+    for filename in ("th08-test-fr.zip", "th08.dat"):
+        emu.sh(f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/{filename}")
     emu.sh(f"am start -W -n {ACTIVITY}")
     ui = Ui(emu, out, {})
     ui.foreign_ok = True
@@ -25,21 +27,27 @@ def probe(emu, out):
                     emu.sh(f"input tap {node.cx} {node.cy}")
                 print(node.label, flush=True)
                 return
-        raise RuntimeError(f"Expected {labels}, saw {screen.texts()}")
+        raise RuntimeError(f"Expected {labels}, saw {sorted(set(screen.texts()))}")
 
     def click(label):
         find(label, tap=True)
 
+    def select_file(filename):
+        if not ui.dump().find(filename):
+            find("Show roots", "Show navigation", "Navigation drawer", tap=True)
+            click("Downloads")
+        click(filename)
+
     click(st["nav_settings"])
     click(st["section_language"])
     click(st["tr_import"])
-    click("th08-test-fr.zip")
+    select_file("th08-test-fr.zip")
     find(st["tr_imported"].replace("%s", "fr"))
     find("fr — Local French")
     emu.sh("input keyevent 4")
     click(st["section_app"])
     click(st["import_files"])
-    click("th08.dat")
+    select_file("th08.dat")
     find(st["import_version"])
     click(st["import_files"])
     if not ui.dump().find("th08 debug"):
